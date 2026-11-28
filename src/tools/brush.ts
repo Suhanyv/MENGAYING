@@ -1,4 +1,4 @@
-// 画笔 / 橡皮擦工具
+// 画笔 / 橡皮擦工具（实时预览笔迹）
 
 import { Tool, pressureOf, type AppLike } from "./tool";
 import type { Vec2 } from "../core/viewport";
@@ -18,6 +18,8 @@ export class BrushTool extends Tool {
     this.lastDoc = doc;
     this.lastScreen = screen;
     this.app.beginStroke();
+    // 立即画出起点
+    this.app.previewStroke(this.pts, true);
   }
 
   onPointerMove(e: PointerEvent, doc: Vec2, screen: Vec2): void {
@@ -27,25 +29,26 @@ export class BrushTool extends Tool {
     const prev = this.pts[this.pts.length - 1];
     const dx = doc.x - prev.x;
     const dy = doc.y - prev.y;
-    if (dx * dx + dy * dy < 0.0001) {
+    if (dx * dx + dy * dy < 0.25) {
+      // 距离过近：只更新压力
       prev.pressure = Math.max(prev.pressure, pressureOf(e));
       return;
     }
     this.pts.push({ x: doc.x, y: doc.y, pressure: pressureOf(e) });
-    if (this.pts.length > 100000) this.pts.splice(0, 50000);
+    this.app.previewStroke([this.pts[this.pts.length - 1]], false);
   }
 
   onPointerUp(_e: PointerEvent, _doc: Vec2, _screen: Vec2): void {
     if (!this.drawing) return;
     this.drawing = false;
-    this.app.commitStroke(this.pts);
+    this.app.endStroke();
     this.pts = [];
   }
 
   onKeyDown(e: KeyboardEvent): boolean {
     if (e.key === "Escape" && this.drawing) {
       this.drawing = false;
-      this.app.commitStroke([]);
+      this.app.cancelStroke();
       this.pts = [];
       return true;
     }

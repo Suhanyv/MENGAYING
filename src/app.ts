@@ -97,6 +97,8 @@ export class App implements AppLike {
   private dpr = Math.min(window.devicePixelRatio || 1, 2);
   private panState: { last: Vec2 } | null = null;
   private editingTextLayer: number | null = null;
+  private textEditorEl: HTMLElement | null = null;
+  private compositeDirty = false;
   private firstLayout = true;
 
   // DOM
@@ -109,6 +111,7 @@ export class App implements AppLike {
   private statusZoom!: HTMLSpanElement;
   private statusPos!: HTMLSpanElement;
   private statusSize!: HTMLSpanElement;
+  private statusSel!: HTMLSpanElement;
   private layersPanel!: LayersPanel;
   private brushPanel!: BrushPanel;
   private colorPanel!: ColorPanel;
@@ -175,7 +178,12 @@ export class App implements AppLike {
     sp3.append(document.createTextNode(t("status.zoom") + ": "));
     this.statusZoom = document.createElement("span");
     sp3.appendChild(this.statusZoom);
-    statusbar.append(sp1, sp2, sp3);
+    const sp4 = document.createElement("span");
+    this.statusSel = document.createElement("span");
+    this.statusSel.className = "status-sel";
+    this.statusSel.textContent = "";
+    sp4.appendChild(this.statusSel);
+    statusbar.append(sp1, sp2, sp3, sp4);
     center.appendChild(statusbar);
 
     this.right = document.createElement("div");
@@ -229,6 +237,12 @@ export class App implements AppLike {
   private startFrame(): void {
     const loop = (now: number) => {
       const time = (now - this.t0) / 1000;
+      // 高频更新的合成结果按帧节流上传
+      if (this.compositeDirty) {
+        this.compositeDirty = false;
+        this.compositeBuf = this.engine.composite();
+        this.gl.upload(this.compositeBuf, this.docW, this.docH);
+      }
       const rect = this.viewport.docRect();
       this.gl.draw({
         x: rect.x * this.dpr,
@@ -273,10 +287,9 @@ export class App implements AppLike {
     this.refreshPanels();
   }
 
-  /** 仅重新合成上传（拖动滑块等高频场景） */
+  /** 标记合成脏（拖动等高频场景，帧循环节流上传） */
   requestRender(): void {
-    this.compositeBuf = this.engine.composite();
-    this.gl.upload(this.compositeBuf, this.docW, this.docH);
+    this.compositeDirty = true;
   }
 
   refreshPanels(): void {
@@ -300,14 +313,19 @@ export class App implements AppLike {
   refreshSelection(): void {
     if (this.engine.selActive()) {
       this.overlay.setSelectionMask(this.engine.selMask(), this.docW, this.docH);
+      this.statusSel.textContent = "▣ " + t("status.sel");
+      this.statusSel.classList.add("on");
     } else {
       this.overlay.clearSelection();
+      this.statusSel.textContent = "";
+      this.statusSel.classList.remove("on");
     }
   }
 
   // ================= 提交包装 =================
 
   commit(label: string, fn: () => void): void {
+    this.engine.historyCancel();
     this.engine.historyBegin();
     fn();
     this.engine.historyCommit(label);
@@ -328,17 +346,28 @@ export class App implements AppLike {
   }
 
   beginStroke(): void {
+    this.engine.historyCancel();
     this.engine.historyBegin();
   }
 
-  commitStroke(pts: { x: number; y: number; pressure: number }[]): void {
-    if (pts.length === 0) {
-      this.engine.historyCancel();
-      this.refresh();
-      return;
+  previewStroke(pts: { x: number; y: number; pressure: number }[], first: boolean): void {
+    if (first) {
+      this.engine.brushBegin(this.state.activeLayer, pts, this.brushParams());
+    } else {
+      this.engine.brushAppend(pts);
     }
-    this.engine.brushStroke(this.state.activeLayer, pts, this.brushParams());
+    this.requestRender();
+  }
+
+  endStroke(): void {
+    this.engine.brushEnd();
     this.engine.historyCommit(t("tool.brush"));
+    this.refresh();
+  }
+
+  cancelStroke(): void {
+    this.engine.brushCancel();
+    this.engine.historyCancel();
     this.refresh();
   }
 
@@ -414,8 +443,8 @@ export class App implements AppLike {
 
   private makeDocBuffer(x: number, y: number, src: Uint8Array, w: number, h: number): Uint8Array {
     const buf = new Uint8Array(this.docW * this.docH * 4);
-    const x0 = Math.round(x);
-    const y0 = Math.round(y);
+    const x0 = Math.max(0, Math.round(x));
+    const y0 = Math.max(0, Math.round(y));
     const cw = Math.max(0, Math.min(w, this.docW - x0));
     const ch = Math.max(0, Math.min(h, this.docH - y0));
     for (let j = 0; j < ch; j++) {
@@ -440,6 +469,10 @@ export class App implements AppLike {
     const editingIdx = existing ? this.state.activeLayer : null;
 
     const sp = this.viewport.docToScreen(x, y);
+    // 先关闭已有的文本编辑器（避免叠加）
+    this.textEditorEl?.remove();
+    this.textEditorEl = null;
+
     const ed = document.createElement("div");
     ed.className = "text-editor";
 
@@ -474,10 +507,12 @@ export class App implements AppLike {
     ed.style.left = Math.max(4, sp.x) + "px";
     ed.style.top = Math.max(4, sp.y) + "px";
     this.canvasWrap.appendChild(ed);
+    this.textEditorEl = ed;
     this.editingTextLayer = editingIdx;
 
     const cleanup = () => {
       ed.remove();
+      if (this.textEditorEl === ed) this.textEditorEl = null;
       this.editingTextLayer = null;
     };
 
@@ -743,7 +778,7 @@ export class App implements AppLike {
   blurDialog(): void {
     showModal({
       title: t("image.blur"),
-      fields: [{ key: "r", label: t("dialog.radius"), type: "number", value: 5, min: 0.5, max: 64, step: 0.5 }],
+      fields: [{ key: "r", label: t("dialog.radius"), type: "number", value: 5, min: 0.5, max: 25, step: 0.5 }],
       onSubmit: (v) =>
         this.commit(t("image.blur"), () =>
           this.engine.filterBlur(this.state.activeLayer, Number(v.r)),

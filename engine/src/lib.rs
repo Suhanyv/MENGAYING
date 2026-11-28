@@ -33,6 +33,8 @@ pub struct Engine {
     pub out_bytes: Vec<u8>,
     /// 最近解码的图像（导入用）
     pub imported: Option<(u32, u32, Vec<u8>)>,
+    /// 进行中的笔迹会话（实时预览）
+    pub stroke_session: Option<(u32, brush::StrokeSession)>,
 }
 
 impl Engine {
@@ -50,6 +52,7 @@ impl Engine {
             out_thumb: None,
             out_bytes: Vec::new(),
             imported: None,
+            stroke_session: None,
         }
     }
 

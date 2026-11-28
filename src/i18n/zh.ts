@@ -114,6 +114,7 @@ export default {
   "status.zoom": "缩放",
   "status.pos": "位置",
   "status.size": "尺寸",
+  "status.sel": "有选区",
 
   "sel.modeReplace": "新选区",
   "sel.modeAdd": "添加到选区",

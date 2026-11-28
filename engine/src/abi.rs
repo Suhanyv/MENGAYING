@@ -641,6 +641,133 @@ pub extern "C" fn mya_brush_stroke(
     .unwrap_or(0)
 }
 
+/// 开始笔迹会话（实时预览）：用首批点初始化并盖章
+#[no_mangle]
+pub extern "C" fn mya_brush_begin(
+    e: u32,
+    idx: u32,
+    pts_ptr: u32,
+    pts_count: u32,
+    size: f32,
+    hardness: f32,
+    opacity: f32,
+    color: u32,
+    erase: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let pts = unsafe { f32_at(pts_ptr, pts_count * 3) };
+        if pts_count == 0 {
+            return 0;
+        }
+        let p = BrushParams {
+            size,
+            hardness,
+            opacity,
+            color: Rgba::from_u32(color),
+            erase: erase != 0,
+        };
+        let first = BrushPoint {
+            x: pts[0],
+            y: pts[1],
+            pressure: pts[2],
+        };
+        let mut sess = brush::StrokeSession::begin(p, first);
+        let rest: Vec<BrushPoint> = pts
+            .chunks_exact(3)
+            .skip(1)
+            .map(|c| BrushPoint {
+                x: c[0],
+                y: c[1],
+                pressure: c[2],
+            })
+            .collect();
+        let mask = if eng.doc.sel_active {
+            Some(&eng.doc.selection)
+        } else {
+            None
+        };
+        let ok = if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            let m = mask.cloned();
+            sess.append(&mut l.raster, m.as_ref(), &rest);
+            1
+        } else {
+            0
+        };
+        if ok == 1 {
+            eng.stroke_session = Some((idx, sess));
+        }
+        ok
+    })
+    .unwrap_or(0)
+}
+
+/// 笔迹会话：追加路径点（等距盖章）
+#[no_mangle]
+pub extern "C" fn mya_brush_append(e: u32, pts_ptr: u32, pts_count: u32) -> u32 {
+    with_engine(e, |eng| {
+        let pts = unsafe { f32_at(pts_ptr, pts_count * 3) };
+        let v: Vec<BrushPoint> = pts
+            .chunks_exact(3)
+            .map(|c| BrushPoint {
+                x: c[0],
+                y: c[1],
+                pressure: c[2],
+            })
+            .collect();
+        let Some((idx, sess)) = eng.stroke_session.as_mut() else {
+            return 0;
+        };
+        let idx = *idx;
+        let mask = if eng.doc.sel_active {
+            Some(&eng.doc.selection)
+        } else {
+            None
+        };
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            let m = mask.cloned();
+            sess.append(&mut l.raster, m.as_ref(), &v);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// 结束笔迹会话（单点补盖章）
+#[no_mangle]
+pub extern "C" fn mya_brush_end(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        let Some((idx, sess)) = eng.stroke_session.take() else {
+            return 0;
+        };
+        let mask = if eng.doc.sel_active {
+            Some(&eng.doc.selection)
+        } else {
+            None
+        };
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            let m = mask.cloned();
+            let mut s = sess;
+            s.finish(&mut l.raster, m.as_ref());
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// 取消笔迹会话（丢弃状态，不补盖章）
+#[no_mangle]
+pub extern "C" fn mya_brush_cancel(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.stroke_session = None;
+        1
+    })
+    .unwrap_or(0)
+}
+
 // ================= 选区 =================
 
 fn sel_refresh(eng: &mut Engine) {

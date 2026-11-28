@@ -101,14 +101,22 @@ export class LayersPanel {
       op.max = "100";
       op.value = String(Math.round(eng.layerOpacity(i) * 100));
       op.title = t("layers.opacity");
-      op.addEventListener("pointerdown", () => eng.historyBegin());
+      let opCommitted = false;
+      op.addEventListener("pointerdown", () => {
+        opCommitted = false;
+        eng.historyBegin();
+      });
       op.addEventListener("input", () => {
         eng.setLayerOpacity(i, Number(op.value) / 100);
         this.app.requestRender();
       });
       op.addEventListener("change", () => {
+        opCommitted = true;
         eng.historyCommit(t("layers.opacity"));
         this.app.refresh();
+      });
+      op.addEventListener("pointerup", () => {
+        if (!opCommitted) eng.historyCancel();
       });
       const blend = document.createElement("select");
       blend.className = "blend-select";
@@ -119,11 +127,19 @@ export class LayersPanel {
         blend.appendChild(opt);
       }
       blend.value = String(eng.layerBlend(i));
-      blend.addEventListener("pointerdown", () => eng.historyBegin());
+      let blendCommitted = false;
+      blend.addEventListener("pointerdown", () => {
+        blendCommitted = false;
+        eng.historyBegin();
+      });
       blend.addEventListener("change", () => {
+        blendCommitted = true;
         eng.setLayerBlend(i, Number(blend.value));
         eng.historyCommit(t("layers.blend"));
         this.app.refresh();
+      });
+      blend.addEventListener("blur", () => {
+        if (!blendCommitted) eng.historyCancel();
       });
       controls.append(op, blend);
       meta.append(name, controls);

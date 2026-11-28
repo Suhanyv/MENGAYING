@@ -45,6 +45,13 @@ export interface WasmExports {
     e: number, idx: number, ptsPtr: number, ptsCount: number,
     size: number, hardness: number, opacity: number, color: number, erase: number,
   ): number;
+  mya_brush_begin(
+    e: number, idx: number, ptsPtr: number, ptsCount: number,
+    size: number, hardness: number, opacity: number, color: number, erase: number,
+  ): number;
+  mya_brush_append(e: number, ptsPtr: number, ptsCount: number): number;
+  mya_brush_end(e: number): number;
+  mya_brush_cancel(e: number): number;
   mya_sel_active(e: number): number;
   mya_sel_set_none(e: number): number;
   mya_sel_set_all(e: number): number;
@@ -347,17 +354,46 @@ export class Engine {
 
   brushStroke(idx: number, pts: BrushPoint[], p: BrushParams): void {
     if (pts.length === 0) return;
+    const b = this.packPoints(pts);
+    this.ex.mya_brush_stroke(
+      this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.color, p.erase ? 1 : 0,
+    );
+    this.freeBytes(b.ptr, b.len);
+  }
+
+  private packPoints(pts: BrushPoint[]): { ptr: number; len: number } {
     const buf = new Float32Array(pts.length * 3);
     pts.forEach((pt, i) => {
       buf[i * 3] = pt.x;
       buf[i * 3 + 1] = pt.y;
       buf[i * 3 + 2] = pt.pressure;
     });
-    const b = this.allocBytes(new Uint8Array(buf.buffer));
-    this.ex.mya_brush_stroke(
+    return this.allocBytes(new Uint8Array(buf.buffer));
+  }
+
+  /** 开始笔迹会话（实时预览） */
+  brushBegin(idx: number, pts: BrushPoint[], p: BrushParams): void {
+    if (pts.length === 0) return;
+    const b = this.packPoints(pts);
+    this.ex.mya_brush_begin(
       this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.color, p.erase ? 1 : 0,
     );
     this.freeBytes(b.ptr, b.len);
+  }
+
+  brushAppend(pts: BrushPoint[]): void {
+    if (pts.length === 0) return;
+    const b = this.packPoints(pts);
+    this.ex.mya_brush_append(this.id, b.ptr, pts.length);
+    this.freeBytes(b.ptr, b.len);
+  }
+
+  brushEnd(): void {
+    this.ex.mya_brush_end(this.id);
+  }
+
+  brushCancel(): void {
+    this.ex.mya_brush_cancel(this.id);
   }
 
   // ---------- 选区 ----------

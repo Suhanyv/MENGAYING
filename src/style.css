@@ -233,6 +233,11 @@ input[type="range"] {
   color: var(--muted);
 }
 
+.status-sel.on {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .right {
   flex: none;
   width: 272px;

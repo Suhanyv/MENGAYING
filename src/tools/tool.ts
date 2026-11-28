@@ -18,7 +18,9 @@ export interface AppLike {
   };
   brushParams(): BrushParams;
   beginStroke(): void;
-  commitStroke(pts: { x: number; y: number; pressure: number }[]): void;
+  previewStroke(pts: { x: number; y: number; pressure: number }[], first: boolean): void;
+  endStroke(): void;
+  cancelStroke(): void;
   commit(label: string, fn: () => void): void;
   refreshSelection(): void;
   applySelShape(kind: 0 | 1, a: Vec2, b: Vec2, mode: number): void;
@@ -51,8 +53,8 @@ export abstract class Tool {
 }
 
 export function pressureOf(e: PointerEvent): number {
-  if (e.pointerType === "mouse") return 0.5;
+  if (e.pointerType === "mouse") return 1.0;
   const p = (e as PointerEvent).pressure;
   if (Number.isFinite(p) && p > 0) return Math.min(1, p);
-  return 0.5;
+  return 1.0;
 }

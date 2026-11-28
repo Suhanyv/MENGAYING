@@ -114,6 +114,7 @@ export default {
   "status.zoom": "Zoom",
   "status.pos": "Position",
   "status.size": "Size",
+  "status.sel": "Selection active",
 
   "sel.modeReplace": "New Selection",
   "sel.modeAdd": "Add to Selection",
