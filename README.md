@@ -29,9 +29,13 @@ pnpm build:wasm      # 编译 Rust 引擎 → WASM
 pnpm tauri dev       # 启动桌面应用（开发模式）
 ```
 
-## 构建发布
+## 运行 / 构建
 
-```powershell
-pnpm build:wasm
-pnpm tauri build     # 产出 exe 安装包
-```
+- **便携版（推荐）**：`F:\MEngAYiNg\target\release\mengaying.exe`，直接双击运行
+- 完整安装包：`pnpm tauri build`，产物在 `src-tauri\target\release\bundle\`
+
+## 文档
+
+- 使用指南：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
