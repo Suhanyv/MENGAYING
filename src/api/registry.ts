@@ -47,7 +47,9 @@ export async function saveSettings(s: ApiSettings): Promise<void> {
   const json = JSON.stringify(s);
   if (isTauri()) {
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("settings_set", { json });
+    const cur = JSON.parse(((await invoke("settings_get")) as string) || "{}") as Record<string, unknown>;
+    Object.assign(cur, s);
+    await invoke("settings_set", { json: JSON.stringify(cur) });
   } else {
     localStorage.setItem("mengaying.api", json);
   }

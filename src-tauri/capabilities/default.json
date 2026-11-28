@@ -3,5 +3,10 @@
   "identifier": "default",
   "description": "MENGAYING default capability",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "clipboard-manager:allow-read-image",
+    "clipboard-manager:allow-write-image"
+  ]
 }

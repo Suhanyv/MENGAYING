@@ -62,8 +62,63 @@ export class LayersPanel {
     mkBtn("layers.down", "↓", () => this.app.moveLayerAction(-1));
     mkBtn("layers.mergeDown", "⇣", () => this.app.mergeDownAction());
     mkBtn("layers.flatten", "▤", () => this.app.flattenAction());
+    const btnRow2 = h("div", "panel-btns");
+    mkBtn2("mask.add", "▦＋", () => this.app.toggleMaskAction());
+    mkBtn2("mask.apply", "▦⤓", () => this.app.applyMaskAction());
+    mkBtn2("mask.remove", "▦✕", () => this.app.removeMaskAction());
+    function mkBtn2(key: string, glyph: string, fn: () => void) {
+      const b = h("button", "icon-btn", glyph);
+      b.title = t(key);
+      b.addEventListener("click", fn);
+      btnRow2.appendChild(b);
+      return b;
+    }
     this.list = h("div", "layers-list") as HTMLDivElement;
-    this.rootEl.append(head, btnRow, this.list);
+    this.rootEl.append(head, btnRow, btnRow2, this.list);
+    this.bindDnd();
+  }
+
+  private dragFrom = -1;
+
+  private bindDnd(): void {
+    this.list.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (this.dragFrom < 0) return;
+      const target = this.domIndexAt(e.clientY);
+      if (target >= 0 && target !== this.dragFrom) {
+        const rows = Array.from(this.list.querySelectorAll<HTMLElement>(".layer-row"));
+        const dragged = rows[this.dragFrom];
+        const anchor = rows[target];
+        if (dragged && anchor) {
+          this.list.insertBefore(dragged, anchor);
+          this.dragFrom = target;
+        }
+      }
+    });
+    this.list.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const domFrom = Number(e.dataTransfer?.getData("text/plain"));
+      const rows = Array.from(this.list.querySelectorAll<HTMLElement>(".layer-row"));
+      const domTo = Math.max(0, rows.findIndex((r) => Number(r.dataset.idx) === domFrom));
+      const n = this.app.engine.layerCount();
+      const fromE = n - 1 - domFrom;
+      const toE = n - 1 - domTo;
+      this.dragFrom = -1;
+      this.app.commitMoveLayer(fromE, toE);
+    });
+    this.list.addEventListener("dragend", () => {
+      this.dragFrom = -1;
+      this.app.refreshLayers();
+    });
+  }
+
+  private domIndexAt(clientY: number): number {
+    const rows = Array.from(this.list.querySelectorAll<HTMLElement>(".layer-row"));
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i].getBoundingClientRect();
+      if (clientY < r.top + r.height / 2) return i;
+    }
+    return rows.length - 1;
   }
 
   render(): void {
@@ -73,6 +128,14 @@ export class LayersPanel {
     this.list.innerHTML = "";
     for (let i = n - 1; i >= 0; i--) {
       const row = h("div", "layer-row" + (i === active ? " active" : ""));
+      row.dataset.idx = String(i);
+      row.draggable = true;
+      row.addEventListener("dragstart", (e) => {
+        this.dragFrom = Array.from(this.list.querySelectorAll(".layer-row")).indexOf(row);
+        row.classList.add("dragging");
+        e.dataTransfer?.setData("text/plain", String(i));
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+      });
 
       const eye = h("button", "layer-eye", eng.layerVisible(i) ? "👁" : "–");
       eye.title = t("layers.visible");
@@ -89,6 +152,16 @@ export class LayersPanel {
 
       const meta = h("div", "layer-meta");
       const name = h("span", "layer-name", eng.layerName(i) || `#${i}`);
+      if (eng.layerHasMask(i)) {
+        const micon = h("span", "layer-mask-icon" + (i === active && this.app.state.maskEditing ? " on" : ""), "▦");
+        micon.title = t("mask.edit");
+        micon.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.app.setActiveLayer(i);
+          this.app.toggleMaskAction();
+        });
+        name.appendChild(micon);
+      }
       name.title = t("layers.add");
       name.addEventListener("dblclick", (e) => {
         e.stopPropagation();
@@ -145,8 +218,7 @@ export class LayersPanel {
       meta.append(name, controls);
       row.append(eye, cv, meta);
       row.addEventListener("click", () => {
-        this.app.state.activeLayer = i;
-        this.app.refreshLayers();
+        this.app.setActiveLayer(i);
       });
       this.list.appendChild(row);
     }

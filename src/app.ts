@@ -26,12 +26,12 @@ import { MoveTool } from "./tools/move";
 import { BucketTool } from "./tools/bucket";
 import { GradientTool } from "./tools/gradient";
 import { CropTool } from "./tools/crop";
-import { MenuBar, type MenuDef } from "./ui/menubar";
+import { MenuBar, type MenuDef, type MenuEntry } from "./ui/menubar";
 import { showModal, confirm } from "./ui/modal";
 import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
 import { ApiPanel } from "./api/panel";
 import { t, setLang, type Lang } from "./i18n";
-import { isTauri, b64ToBytes, bytesToB64 } from "./util";
+import { isTauri, b64ToBytes, bytesToB64, clipboardWriteImage, clipboardReadImage } from "./util";
 
 const TOOL_CTORS = [
   BrushTool,
@@ -97,7 +97,24 @@ export class App implements AppLike {
     wandTolerance: 24,
     activeLayer: 0,
     projectPath: null as string | null,
+    maskEditing: false,
+    recentPaths: [] as string[],
   };
+
+  private transformState: {
+    tx: number;
+    ty: number;
+    sx: number;
+    sy: number;
+    rot: number;
+    box: { x: number; y: number; w: number; h: number };
+    center: { x: number; y: number };
+  } | null = null;
+  private transformMode: "move" | "scale" | "rotate" | null = null;
+  private transformLast: Vec2 = { x: 0, y: 0 };
+  private transformStartDist = 0;
+  private transformStartAngle = 0;
+  private transformCorner: Vec2 = { x: 0, y: 0 };
 
   private gl: GLView;
   private tools = new Map<string, Tool>();
@@ -116,6 +133,8 @@ export class App implements AppLike {
   private textEditorEl: HTMLElement | null = null;
   private compositeDirty = false;
   private firstLayout = true;
+  private dirty = false;
+  private autosaveTimer = 0;
 
   // DOM
   private menubarSlot!: HTMLElement;
@@ -128,6 +147,7 @@ export class App implements AppLike {
   private statusPos!: HTMLSpanElement;
   private statusSize!: HTMLSpanElement;
   private statusSel!: HTMLSpanElement;
+  private statusMask!: HTMLSpanElement;
   private layersPanel!: LayersPanel;
   private brushPanel!: BrushPanel;
   private colorPanel!: ColorPanel;
@@ -152,6 +172,9 @@ export class App implements AppLike {
     this.resize();
     this.refresh();
     this.startFrame();
+    this.startAutosave();
+    void this.loadRecent();
+    void this.restoreAutosavePrompt();
   }
 
   // ================= 骨架 =================
@@ -199,7 +222,12 @@ export class App implements AppLike {
     this.statusSel.className = "status-sel";
     this.statusSel.textContent = "";
     sp4.appendChild(this.statusSel);
-    statusbar.append(sp1, sp2, sp3, sp4);
+    const sp5 = document.createElement("span");
+    this.statusMask = document.createElement("span");
+    this.statusMask.className = "status-sel";
+    this.statusMask.textContent = "";
+    sp5.appendChild(this.statusMask);
+    statusbar.append(sp1, sp2, sp3, sp4, sp5);
     center.appendChild(statusbar);
 
     this.right = document.createElement("div");
@@ -214,8 +242,7 @@ export class App implements AppLike {
 
   /** 可重建的 UI（菜单/工具条/面板，语言切换时重建） */
   private buildChrome(): void {
-    this.menubarSlot.innerHTML = "";
-    new MenuBar(this.menubarSlot, this.buildMenus());
+    this.buildMenuBar();
 
     this.toolrail.innerHTML = "";
     for (const [id] of this.tools) {
@@ -246,6 +273,22 @@ export class App implements AppLike {
     void new ApiPanel(apiBox, this);
 
     this.overlayCanvas.style.cursor = this.activeTool.cursor;
+    this.refreshMaskStatus();
+  }
+
+  private buildMenuBar(): void {
+    this.menubarSlot.innerHTML = "";
+    new MenuBar(this.menubarSlot, this.buildMenus());
+  }
+
+  private buildRecentEntries(): (MenuEntry | "sep")[] {
+    const paths = this.state.recentPaths;
+    if (paths.length === 0) return [];
+    const items: (MenuEntry | "sep")[] = [{ key: "recentTitle", label: t("file.recent") }];
+    for (const p of paths.slice(0, 8)) {
+      items.push({ key: "recent:" + p, label: p, action: () => void this.openPathAction(p) });
+    }
+    return items;
   }
 
   // ================= 渲染循环 =================
@@ -268,7 +311,11 @@ export class App implements AppLike {
       });
       this.overlay.clear();
       this.overlay.drawAnts(rect, time);
-      this.activeTool.drawPreview(this.overlay.ctx);
+      if (this.transformState) {
+        this.drawTransformPreview(this.overlay.ctx);
+      } else {
+        this.activeTool.drawPreview(this.overlay.ctx);
+      }
       this.statusZoom.textContent = Math.round(this.viewport.scale * 100) + "%";
       this.statusPos.textContent = `${Math.round(this.lastMouseDoc.x)}, ${Math.round(this.lastMouseDoc.y)}`;
       this.raf = requestAnimationFrame(loop);
@@ -344,7 +391,8 @@ export class App implements AppLike {
     this.engine.historyCancel();
     this.engine.historyBegin();
     fn();
-    this.engine.historyCommit(label);
+    const changed = this.engine.historyCommit(label);
+    if (changed) this.dirty = true;
     this.refresh();
   }
 
@@ -367,7 +415,13 @@ export class App implements AppLike {
   }
 
   previewStroke(pts: { x: number; y: number; pressure: number }[], first: boolean): void {
-    if (first) {
+    if (this.state.maskEditing) {
+      if (first) {
+        this.engine.maskBegin(this.state.activeLayer, pts, this.brushParams());
+      } else {
+        this.engine.maskAppend(pts);
+      }
+    } else if (first) {
       this.engine.brushBegin(this.state.activeLayer, pts, this.brushParams());
     } else {
       this.engine.brushAppend(pts);
@@ -376,13 +430,22 @@ export class App implements AppLike {
   }
 
   endStroke(label?: string): void {
-    this.engine.brushEnd();
-    this.engine.historyCommit(label ?? t("tool.brush"));
+    if (this.state.maskEditing) {
+      this.engine.maskEnd();
+    } else {
+      this.engine.brushEnd();
+    }
+    const changed = this.engine.historyCommit(label ?? (this.state.maskEditing ? t("mask.edit") : t("tool.brush")));
+    if (changed) this.dirty = true;
     this.refresh();
   }
 
   cancelStroke(): void {
-    this.engine.brushCancel();
+    if (this.state.maskEditing) {
+      this.engine.maskCancel();
+    } else {
+      this.engine.brushCancel();
+    }
     this.engine.historyCancel();
     this.refresh();
   }
@@ -631,6 +694,198 @@ export class App implements AppLike {
     ta.focus();
   }
 
+  // ================= 蒙版 =================
+
+  refreshMaskStatus(): void {
+    if (this.state.maskEditing) {
+      this.statusMask.textContent = "▦ " + t("mask.editing");
+      this.statusMask.classList.add("on");
+    } else {
+      this.statusMask.textContent = "";
+      this.statusMask.classList.remove("on");
+    }
+  }
+
+  toggleMaskAction(): void {
+    const idx = this.state.activeLayer;
+    if (this.engine.layerHasMask(idx)) {
+      this.state.maskEditing = !this.state.maskEditing;
+    } else {
+      this.commit(t("mask.add"), () => this.engine.layerAddMask(idx));
+      this.state.maskEditing = true;
+    }
+    this.refreshMaskStatus();
+    this.refreshLayers();
+  }
+
+  removeMaskAction(): void {
+    const idx = this.state.activeLayer;
+    if (!this.engine.layerHasMask(idx)) return;
+    this.state.maskEditing = false;
+    this.commit(t("mask.remove"), () => this.engine.layerRemoveMask(idx));
+    this.refreshMaskStatus();
+  }
+
+  applyMaskAction(): void {
+    const idx = this.state.activeLayer;
+    if (!this.engine.layerHasMask(idx)) return;
+    this.state.maskEditing = false;
+    this.commit(t("mask.apply"), () => this.engine.layerApplyMask(idx));
+    this.refreshMaskStatus();
+  }
+
+  setActiveLayer(i: number): void {
+    this.state.activeLayer = i;
+    if (this.state.maskEditing && !this.engine.layerHasMask(i)) {
+      this.state.maskEditing = false;
+      this.refreshMaskStatus();
+    }
+    this.refreshLayers();
+  }
+
+  commitMoveLayer(from: number, to: number): void {
+    if (from === to) return;
+    this.commit(t("layers.move"), () => {
+      if (!this.engine.moveLayer(from, to)) return;
+      const a = this.state.activeLayer;
+      if (a === from) {
+        this.state.activeLayer = to;
+      } else if (from < a && a <= to) {
+        this.state.activeLayer = a - 1;
+      } else if (to <= a && a < from) {
+        this.state.activeLayer = a + 1;
+      }
+    });
+  }
+
+  // ================= 最近文件 / 自动保存 =================
+
+  private async readAppSettings(): Promise<Record<string, unknown>> {
+    try {
+      if (isTauri()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const json = (await invoke("settings_get")) as string;
+        return JSON.parse(json || "{}") as Record<string, unknown>;
+      }
+      return JSON.parse(localStorage.getItem("mengaying.settings") || "{}") as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+
+  private async writeAppSettings(s: Record<string, unknown>): Promise<void> {
+    const json = JSON.stringify(s);
+    if (isTauri()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("settings_set", { json });
+    } else {
+      localStorage.setItem("mengaying.settings", json);
+    }
+  }
+
+  private async loadRecent(): Promise<void> {
+    const s = await this.readAppSettings();
+    const recent = Array.isArray(s.recent) ? (s.recent as string[]) : [];
+    this.state.recentPaths = recent;
+    this.buildMenuBar();
+  }
+
+  private async pushRecent(path: string): Promise<void> {
+    if (!path || path.startsWith("browser:")) return;
+    const list = [path, ...this.state.recentPaths.filter((p) => p !== path)].slice(0, 10);
+    this.state.recentPaths = list;
+    const s = await this.readAppSettings();
+    s.recent = list;
+    await this.writeAppSettings(s);
+    this.buildMenuBar();
+  }
+
+  async openPathAction(path: string): Promise<void> {
+    try {
+      if (!isTauri()) return;
+      const { invoke } = await import("@tauri-apps/api/core");
+      const b64 = (await invoke("read_file_bytes", { path })) as string;
+      const bytes = b64ToBytes(b64);
+      if (path.toLowerCase().endsWith(".mya")) {
+        if (!this.engine.loadProject(bytes)) {
+          this.toast(t("msg.failed", { err: "MYA" }));
+          return;
+        }
+        this.state.projectPath = path;
+        this.syncDocAfterLoad();
+      } else {
+        const ne = createEngineFromImage(this.ex, bytes);
+        if (!ne) {
+          this.toast(t("msg.unsupported"));
+          return;
+        }
+        this.swapEngine(ne);
+      }
+      void this.pushRecent(path);
+      this.toast(t("msg.opened", { path }));
+    } catch (err) {
+      this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  private syncDocAfterLoad(): void {
+    const { w, h } = this.engine.docSize();
+    this.docW = w;
+    this.docH = h;
+    this.viewport.setDocSize(w, h);
+    this.overlay.clearSelection();
+    this.state.activeLayer = 0;
+    this.state.maskEditing = false;
+    this.refreshMaskStatus();
+    this.viewport.fit();
+    this.refresh();
+    this.statusSize.textContent = `${w} × ${h}`;
+  }
+
+  private startAutosave(): void {
+    window.clearInterval(this.autosaveTimer);
+    this.autosaveTimer = window.setInterval(() => void this.autosave(), 120000);
+  }
+
+  private async autosave(): Promise<void> {
+    if (!isTauri() || !this.dirty) return;
+    try {
+      const bytes = this.engine.projectBytes();
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("write_file_bytes", {
+        path: "F:\\MENGAYINGData\\autosave.mya",
+        dataBase64: bytesToB64(bytes),
+      });
+    } catch {
+      // 静默
+    }
+  }
+
+  private async restoreAutosavePrompt(): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const exists = (await invoke("file_exists", { path: "F:\\MENGAYINGData\\autosave.mya" })) as boolean;
+      if (!exists) return;
+      confirm(t("autosave.title"), t("autosave.found"), () => void this.restoreAutosave());
+    } catch {
+      // 静默
+    }
+  }
+
+  private async restoreAutosave(): Promise<void> {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const b64 = (await invoke("read_file_bytes", { path: "F:\\MENGAYINGData\\autosave.mya" })) as string;
+      if (this.engine.loadProject(b64ToBytes(b64))) {
+        this.syncDocAfterLoad();
+        this.toast(t("autosave.restored"));
+      }
+    } catch {
+      // 静默
+    }
+  }
+
   // ================= 图层动作 =================
 
   addLayerAction(): void {
@@ -690,6 +945,7 @@ export class App implements AppLike {
           { key: "new", label: t("file.new"), shortcut: "Ctrl+N", action: () => this.newDocumentDialog() },
           { key: "open", label: t("file.open"), shortcut: "Ctrl+O", action: () => void this.openImageAction() },
           { key: "openProject", label: t("file.openProject"), action: () => void this.openProjectAction() },
+          ...this.buildRecentEntries(),
           "sep",
           { key: "save", label: t("file.saveProject"), shortcut: "Ctrl+S", action: () => void this.saveProjectAction(false) },
           { key: "saveAs", label: t("file.saveProjectAs"), shortcut: "Ctrl+Shift+S", action: () => void this.saveProjectAction(true) },
@@ -705,6 +961,12 @@ export class App implements AppLike {
         entries: [
           { key: "undo", label: t("edit.undo"), shortcut: "Ctrl+Z", action: () => this.undo() },
           { key: "redo", label: t("edit.redo"), shortcut: "Ctrl+Y", action: () => this.redo() },
+          "sep",
+          { key: "cut", label: t("edit.cut"), shortcut: "Ctrl+X", action: () => void this.cutAction() },
+          { key: "copy", label: t("edit.copy"), shortcut: "Ctrl+C", action: () => void this.copyAction() },
+          { key: "paste", label: t("edit.paste"), shortcut: "Ctrl+V", action: () => void this.pasteAction() },
+          "sep",
+          { key: "freeTransform", label: t("edit.freeTransform"), shortcut: "Ctrl+T", action: () => this.startTransform() },
           "sep",
           { key: "clearSel", label: t("edit.clearSel"), shortcut: "Del", action: () => this.clearSelectionContent() },
           { key: "fillSel", label: t("edit.fillSel"), action: () => this.fillSelectionDialog() },
@@ -787,7 +1049,245 @@ export class App implements AppLike {
     if (this.engine.historyRedo()) this.refresh();
   }
 
-  // ================= 选区动作 =================
+  // ================= 自由变换 =================
+
+  startTransform(): void {
+    if (this.transformState || this.engine.layerCount() === 0) return;
+    this.transformState = {
+      tx: 0,
+      ty: 0,
+      sx: 1,
+      sy: 1,
+      rot: 0,
+      box: { x: 0, y: 0, w: this.docW, h: this.docH },
+      center: { x: this.docW / 2, y: this.docH / 2 },
+    };
+    this.transformMode = null;
+  }
+
+  private transformBox(): { cx: number; cy: number; w: number; h: number; rot: number } {
+    const s = this.transformState!;
+    const c = s.center;
+    const cx = c.x + s.tx;
+    const cy = c.y + s.ty;
+    return { cx, cy, w: s.box.w * s.sx, h: s.box.h * s.sy, rot: s.rot };
+  }
+
+  /** 变换后的 4 个角（文档坐标） */
+  private transformCorners(): { p: Vec2[]; c: { x: number; y: number } } {
+    const { cx, cy, w, h, rot } = this.transformBox();
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const hw = w / 2;
+    const hh = h / 2;
+    const p = [
+      { x: -hw, y: -hh },
+      { x: hw, y: -hh },
+      { x: hw, y: hh },
+      { x: -hw, y: hh },
+    ].map((v) => ({ x: cx + v.x * cos - v.y * sin, y: cy + v.x * sin + v.y * cos }));
+    return { p, c: { x: cx, y: cy } };
+  }
+
+  private handleTransformDown(doc: Vec2, e: PointerEvent): void {
+    const s = this.transformState!;
+    const { p, c } = this.transformCorners();
+    const R = 10 / this.viewport.scale;
+    // 角手柄 → 缩放
+    for (let i = 0; i < 4; i++) {
+      if (Math.hypot(doc.x - p[i].x, doc.y - p[i].y) <= R) {
+        this.transformMode = "scale";
+        this.transformCorner = p[i];
+        this.transformLast = doc;
+        this.transformStartDist = Math.hypot(doc.x - c.x, doc.y - c.y);
+        this.transformStartAngle = Math.atan2(doc.y - c.y, doc.x - c.x);
+        return;
+      }
+    }
+    // 边中点手柄 → 旋转
+    const edges = [
+      { x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2 },
+      { x: (p[1].x + p[2].x) / 2, y: (p[1].y + p[2].y) / 2 },
+      { x: (p[2].x + p[3].x) / 2, y: (p[2].y + p[3].y) / 2 },
+      { x: (p[3].x + p[0].x) / 2, y: (p[3].y + p[0].y) / 2 },
+    ];
+    for (const m of edges) {
+      if (Math.hypot(doc.x - m.x, doc.y - m.y) <= R) {
+        this.transformMode = "rotate";
+        this.transformLast = doc;
+        this.transformStartAngle = Math.atan2(doc.y - c.y, doc.x - c.x) - s.rot;
+        return;
+      }
+    }
+    // 内部 → 平移
+    this.transformMode = "move";
+    this.transformLast = doc;
+    void e;
+  }
+
+  private handleTransformMove(doc: Vec2): void {
+    const s = this.transformState!;
+    if (!this.transformMode) return;
+    if (this.transformMode === "move") {
+      s.tx += doc.x - this.transformLast.x;
+      s.ty += doc.y - this.transformLast.y;
+      this.transformLast = doc;
+    } else if (this.transformMode === "scale") {
+      const c = { x: s.center.x + s.tx, y: s.center.y + s.ty };
+      const d = Math.hypot(doc.x - c.x, doc.y - c.y);
+      const ang = Math.atan2(doc.y - c.y, doc.x - c.x);
+      // 角手柄初始角（相对中心，减去旋转）
+      const initAng = this.transformStartAngle - s.rot;
+      void ang;
+      void initAng;
+      if (d < 1e-3) return;
+      const k = d / Math.max(1e-3, this.transformStartDist);
+      // 原角到中心的方向角（变换前）
+      const cornerAng = Math.atan2(this.transformCorner.y - s.center.y, this.transformCorner.x - s.center.x);
+      // 指针方向与该角方向夹角的余弦 → 轴向分解
+      const rel = Math.atan2(doc.y - c.y, doc.x - c.x) - s.rot;
+      const cosP = Math.cos(cornerAng - rel);
+      const kx = Math.min(100, Math.max(-100, k * cosP));
+      s.sx = Math.min(100, Math.max(0.01, s.sx * kx));
+      s.sy = s.sx;
+      void this.transformLast;
+    } else if (this.transformMode === "rotate") {
+      const c = { x: s.center.x + s.tx, y: s.center.y + s.ty };
+      const ang = Math.atan2(doc.y - c.y, doc.x - c.x);
+      s.rot = ang - this.transformStartAngle;
+    }
+  }
+
+  private handleTransformUp(): void {
+    this.transformMode = null;
+  }
+
+  private commitTransform(): void {
+    const s = this.transformState!;
+    const selActive = this.engine.selActive();
+    this.commit(t("edit.freeTransform"), () => {
+      if (selActive) {
+        this.engine.transformSelection(
+          this.state.activeLayer,
+          s.center.x,
+          s.center.y,
+          s.sx,
+          s.sy,
+          s.rot,
+          s.tx,
+          s.ty,
+        );
+      } else {
+        this.engine.transformLayer(
+          this.state.activeLayer,
+          s.center.x,
+          s.center.y,
+          s.sx,
+          s.sy,
+          s.rot,
+          s.tx,
+          s.ty,
+        );
+      }
+    });
+    this.transformState = null;
+    this.transformMode = null;
+  }
+
+  private cancelTransform(): void {
+    this.transformState = null;
+    this.transformMode = null;
+  }
+
+  private drawTransformPreview(g: CanvasRenderingContext2D): void {
+    const { p, c } = this.transformCorners();
+    const vp = this.viewport;
+    const sp = p.map((v) => vp.docToScreen(v.x, v.y));
+    const sc = vp.docToScreen(c.x, c.y);
+    g.strokeStyle = "#3b82f6";
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.moveTo(sp[0].x, sp[0].y);
+    for (let i = 1; i < 4; i++) g.lineTo(sp[i].x, sp[i].y);
+    g.closePath();
+    g.stroke();
+    // 手柄
+    const handle = (x: number, y: number) => {
+      g.fillStyle = "#ffffff";
+      g.strokeStyle = "#3b82f6";
+      g.lineWidth = 1;
+      g.beginPath();
+      g.rect(x - 4, y - 4, 8, 8);
+      g.fill();
+      g.stroke();
+    };
+    for (const v of sp) handle(v.x, v.y);
+    const edges = [
+      { x: (sp[0].x + sp[1].x) / 2, y: (sp[0].y + sp[1].y) / 2 },
+      { x: (sp[1].x + sp[2].x) / 2, y: (sp[1].y + sp[2].y) / 2 },
+      { x: (sp[2].x + sp[3].x) / 2, y: (sp[2].y + sp[3].y) / 2 },
+      { x: (sp[3].x + sp[0].x) / 2, y: (sp[3].y + sp[0].y) / 2 },
+    ];
+    for (const m of edges) {
+      g.beginPath();
+      g.arc(m.x, m.y, 3, 0, Math.PI * 2);
+      g.fillStyle = "#ffffff";
+      g.fill();
+      g.strokeStyle = "#3b82f6";
+      g.stroke();
+    }
+    g.beginPath();
+    g.arc(sc.x, sc.y, 3, 0, Math.PI * 2);
+    g.fillStyle = "#3b82f6";
+    g.fill();
+  }
+
+  // ================= 剪贴板 =================
+
+  async copyAction(): Promise<void> {
+    this.engine.clipCopy(this.state.activeLayer);
+    if (isTauri()) {
+      try {
+        const png = this.engine.encodePng(MERGED);
+        if (png.length) await clipboardWriteImage(png);
+      } catch {
+        // 系统剪贴板失败时内部剪贴板仍可用
+      }
+    }
+    this.toast(t("clip.copied"));
+  }
+
+  async cutAction(): Promise<void> {
+    await this.copyAction();
+    if (this.engine.selActive()) {
+      this.commit(t("edit.cut"), () => this.engine.selClear(this.state.activeLayer));
+    } else {
+      this.commit(t("edit.cut"), () => this.engine.clearLayer(this.state.activeLayer));
+    }
+  }
+
+  async pasteAction(): Promise<void> {
+    // 优先系统剪贴板
+    const img = await clipboardReadImage();
+    if (img && img.w > 0 && img.h > 0) {
+      const buf = this.makeDocBuffer(0, 0, img.rgba, img.w, img.h);
+      this.commit(t("edit.paste"), () => {
+        const idx = this.engine.addLayer(t("edit.paste"));
+        this.engine.setLayerRgba(idx, buf);
+        this.state.activeLayer = idx;
+      });
+      return;
+    }
+    // 回退到内部剪贴板
+    if (this.engine.clipHas()) {
+      this.commit(t("edit.paste"), () => {
+        const idx = this.engine.clipPaste(t("edit.paste"));
+        if (idx !== FAIL) this.state.activeLayer = idx;
+      });
+      return;
+    }
+    this.toast(t("clip.empty"));
+  }
 
   selectAll(): void {
     this.engine.selSetAll();
@@ -1139,15 +1639,8 @@ export class App implements AppLike {
         this.toast(t("msg.failed", { err: "MYA" }));
         return;
       }
-      const { w, h } = this.engine.docSize();
-      this.docW = w;
-      this.docH = h;
-      this.viewport.setDocSize(w, h);
-      this.overlay.clearSelection();
-      this.state.activeLayer = 0;
-      this.viewport.fit();
-      this.refresh();
-      this.statusSize.textContent = `${w} × ${h}`;
+      this.syncDocAfterLoad();
+      if (this.state.projectPath) void this.pushRecent(this.state.projectPath);
       this.toast(t("msg.opened", { path: this.state.projectPath ?? "" }));
     } catch (err) {
       this.toast(t("msg.failed", { err: String(err) }));
@@ -1163,10 +1656,25 @@ export class App implements AppLike {
         if (!path) return;
       }
       await this.writeBytes(path, bytes);
-      if (!path.startsWith("browser:")) this.state.projectPath = path;
+      if (!path.startsWith("browser:")) {
+        this.state.projectPath = path;
+        this.dirty = false;
+        void this.pushRecent(path);
+        void this.deleteAutosave();
+      }
       this.toast(t("msg.saved", { path }));
     } catch (err) {
       this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  private async deleteAutosave(): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("delete_file", { path: "F:\\MENGAYINGData\\autosave.mya" });
+    } catch {
+      // 静默
     }
   }
 
@@ -1232,6 +1740,10 @@ export class App implements AppLike {
       this.overlayCanvas.setPointerCapture(e.pointerId);
       const p = this.posFromEvent(e);
       this.lastMouseDoc = p.doc;
+      if (this.transformState) {
+        this.handleTransformDown(p.doc, e);
+        return;
+      }
       if (e.button === 1) {
         this.panState = { last: p.screen };
         e.preventDefault();
@@ -1242,6 +1754,10 @@ export class App implements AppLike {
     this.overlayCanvas.addEventListener("pointermove", (e) => {
       const p = this.posFromEvent(e);
       this.lastMouseDoc = p.doc;
+      if (this.transformState) {
+        this.handleTransformMove(p.doc);
+        return;
+      }
       if (this.panState) {
         this.viewport.panBy(p.screen.x - this.panState.last.x, p.screen.y - this.panState.last.y);
         this.viewport.clampPan();
@@ -1251,11 +1767,15 @@ export class App implements AppLike {
       this.activeTool.onPointerMove(e, p.doc, p.screen);
     });
     const endPointer = (e: PointerEvent) => {
+      const p = this.posFromEvent(e);
+      if (this.transformState) {
+        this.handleTransformUp();
+        return;
+      }
       if (this.panState) {
         this.panState = null;
         return;
       }
-      const p = this.posFromEvent(e);
       this.activeTool.onPointerUp(e, p.doc, p.screen);
     };
     this.overlayCanvas.addEventListener("pointerup", endPointer);
@@ -1286,6 +1806,35 @@ export class App implements AppLike {
       if (this.activeTool.onKeyDown(e)) return;
       const k = e.key.toLowerCase();
       const ctrl = e.ctrlKey || e.metaKey;
+      if (this.transformState) {
+        if (k === "enter") {
+          e.preventDefault();
+          this.commitTransform();
+        } else if (k === "escape") {
+          this.cancelTransform();
+        }
+        return;
+      }
+      if (ctrl && k === "t") {
+        e.preventDefault();
+        this.startTransform();
+        return;
+      }
+      if (ctrl && k === "c") {
+        e.preventDefault();
+        void this.copyAction();
+        return;
+      }
+      if (ctrl && k === "v") {
+        e.preventDefault();
+        void this.pasteAction();
+        return;
+      }
+      if (ctrl && k === "x") {
+        e.preventDefault();
+        void this.cutAction();
+        return;
+      }
       if (ctrl && k === "z" && !e.shiftKey) {
         e.preventDefault();
         this.undo();

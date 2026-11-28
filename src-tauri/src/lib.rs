@@ -28,6 +28,14 @@ fn file_exists(path: String) -> bool {
     PathBuf::from(&path).exists()
 }
 
+#[tauri::command]
+fn delete_file(path: String) -> Result<(), String> {
+    if !PathBuf::from(&path).exists() {
+        return Ok(());
+    }
+    fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))
+}
+
 // ================= 外部 API 代理 =================
 
 #[derive(serde::Deserialize)]
@@ -121,10 +129,12 @@ fn settings_set(json: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             read_file_bytes,
             write_file_bytes,
             file_exists,
+            delete_file,
             api_request,
             settings_get,
             settings_set
