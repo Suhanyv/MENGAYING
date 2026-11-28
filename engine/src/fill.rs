@@ -37,18 +37,27 @@ fn color_close(a: Rgba, b: Rgba, tol: f32) -> bool {
     d <= tol
 }
 
-/// 油漆桶：从 (x,y) 泛洪填充（tolerance 0..100）
-pub fn bucket(raster: &mut Raster, x: u32, y: u32, tolerance: f32, contiguous: bool, color: Rgba) {
+/// 油漆桶：从 (x,y) 泛洪填充（tolerance 0..100），受选区约束
+pub fn bucket(
+    raster: &mut Raster,
+    mask: Option<&Mask>,
+    x: u32,
+    y: u32,
+    tolerance: f32,
+    contiguous: bool,
+    color: Rgba,
+) {
     if x >= raster.w || y >= raster.h {
         return;
     }
+    let in_mask = |px: u32, py: u32| mask.map(|m| m.get(px, py)).unwrap_or(true);
     let tol = tolerance.clamp(0.0, 100.0) * 2.55;
     let target = raster.get(x, y);
     if !contiguous {
         let mut todo = Vec::new();
         for py in 0..raster.h {
             for px in 0..raster.w {
-                if color_close(raster.get(px, py), target, tol) {
+                if in_mask(px, py) && color_close(raster.get(px, py), target, tol) {
                     todo.push((px, py));
                 }
             }
@@ -65,7 +74,7 @@ pub fn bucket(raster: &mut Raster, x: u32, y: u32, tolerance: f32, contiguous: b
             continue;
         }
         visited.set(cx, cy, true);
-        if !color_close(raster.get(cx, cy), target, tol) {
+        if !in_mask(cx, cy) || !color_close(raster.get(cx, cy), target, tol) {
             continue;
         }
         paint_pixel(raster, cx, cy, color);

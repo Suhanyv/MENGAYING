@@ -24,6 +24,7 @@ export interface AppLike {
   requestRender(): void;
   engine_getLayerRgba(): Uint8Array;
   engine_shiftLayer(snapshot: Uint8Array, dx: number, dy: number): void;
+  engine_setLayerRgba(bytes: Uint8Array): void;
   bucketFillAt(x: number, y: number, contiguous: boolean): void;
   gradientApply(a: Vec2, b: Vec2, radial: boolean): void;
   cropTo(a: Vec2, b: Vec2): void;

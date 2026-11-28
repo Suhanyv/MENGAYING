@@ -178,10 +178,16 @@ impl Document {
         Some(doc)
     }
 
-    /// 图层缩略图（等比例缩小到 max_side 内，盒式平均）
+    /// 图层缩略图（等比例缩小到 max_side 内，盒式平均，反映蒙版）
     pub fn layer_thumbnail(&self, idx: usize, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
         let l = self.layers.get(idx)?;
-        downscale(&l.raster, max_side)
+        let mut r = l.raster.clone();
+        if let Some(m) = &l.mask {
+            for i in (0..r.px.len()).step_by(4) {
+                r.px[i + 3] = (r.px[i + 3] as u32 * m.data[i / 4] as u32 / 255) as u8;
+            }
+        }
+        downscale(&r, max_side)
     }
 
     // ---------- 裁剪 / 画布调整 ----------

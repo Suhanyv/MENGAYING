@@ -40,10 +40,26 @@ pub fn transform(
     tx: f32,
     ty: f32,
 ) {
+    let src = raster.clone();
+    transform_with_source(raster, &src, mask, cx, cy, scale_x, scale_y, rotate, tx, ty);
+}
+
+/// 从指定源位图采样（变换选区内容时源=清除前的快照）
+pub fn transform_with_source(
+    raster: &mut Raster,
+    src: &Raster,
+    mask: Option<&Mask>,
+    cx: f32,
+    cy: f32,
+    scale_x: f32,
+    scale_y: f32,
+    rotate: f32,
+    tx: f32,
+    ty: f32,
+) {
     if scale_x.abs() < 1e-6 || scale_y.abs() < 1e-6 {
         return;
     }
-    let src = raster.clone();
     let cos = rotate.cos();
     let sin = rotate.sin();
     for y in 0..raster.h {
@@ -61,7 +77,7 @@ pub fn transform(
             let ry = -px * sin + py * cos;
             let sx = rx / scale_x + cx - 0.5;
             let sy = ry / scale_y + cy - 0.5;
-            raster.set(x, y, sample_bilinear(&src, sx, sy));
+            raster.set(x, y, sample_bilinear(src, sx, sy));
         }
     }
 }

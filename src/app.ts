@@ -488,6 +488,11 @@ export class App implements AppLike {
     this.engine.shiftLayerFrom(this.state.activeLayer, snapshot, dx, dy);
   }
 
+  engine_setLayerRgba(bytes: Uint8Array): void {
+    this.engine.setLayerRgba(this.state.activeLayer, bytes);
+    this.requestRender();
+  }
+
   bucketFillAt(x: number, y: number, contiguous: boolean): void {
     const [r, g, b] = hexToRgb(this.state.fg);
     this.commit(t("tool.bucket"), () =>
@@ -1179,22 +1184,12 @@ export class App implements AppLike {
     } else if (this.transformMode === "scale") {
       const c = { x: s.center.x + s.tx, y: s.center.y + s.ty };
       const d = Math.hypot(doc.x - c.x, doc.y - c.y);
-      const ang = Math.atan2(doc.y - c.y, doc.x - c.x);
-      // 角手柄初始角（相对中心，减去旋转）
-      const initAng = this.transformStartAngle - s.rot;
-      void ang;
-      void initAng;
       if (d < 1e-3) return;
+      // 距中心距离比 → 统一缩放（可预测的手感）
       const k = d / Math.max(1e-3, this.transformStartDist);
-      // 原角到中心的方向角（变换前）
-      const cornerAng = Math.atan2(this.transformCorner.y - s.center.y, this.transformCorner.x - s.center.x);
-      // 指针方向与该角方向夹角的余弦 → 轴向分解
-      const rel = Math.atan2(doc.y - c.y, doc.x - c.x) - s.rot;
-      const cosP = Math.cos(cornerAng - rel);
-      const kx = Math.min(100, Math.max(-100, k * cosP));
-      s.sx = Math.min(100, Math.max(0.01, s.sx * kx));
-      s.sy = s.sx;
-      void this.transformLast;
+      const ns = Math.min(100, Math.max(0.01, s.sx * k));
+      s.sx = ns;
+      s.sy = ns;
     } else if (this.transformMode === "rotate") {
       const c = { x: s.center.x + s.tx, y: s.center.y + s.ty };
       const ang = Math.atan2(doc.y - c.y, doc.x - c.x);
@@ -1292,7 +1287,8 @@ export class App implements AppLike {
     this.engine.clipCopy(this.state.activeLayer);
     if (isTauri()) {
       try {
-        const png = this.engine.encodePng(MERGED);
+        // 复制当前图层内容（非整幅合并图）
+        const png = this.engine.encodePng(this.state.activeLayer);
         if (png.length) await clipboardWriteImage(png);
       } catch {
         // 系统剪贴板失败时内部剪贴板仍可用
@@ -1311,10 +1307,12 @@ export class App implements AppLike {
   }
 
   async pasteAction(): Promise<void> {
-    // 优先系统剪贴板
+    // 优先系统剪贴板（居中放置）
     const img = await clipboardReadImage();
     if (img && img.w > 0 && img.h > 0) {
-      const buf = this.makeDocBuffer(0, 0, img.rgba, img.w, img.h);
+      const px = Math.round((this.docW - img.w) / 2);
+      const py = Math.round((this.docH - img.h) / 2);
+      const buf = this.makeDocBuffer(px, py, img.rgba, img.w, img.h);
       this.commit(t("edit.paste"), () => {
         const idx = this.engine.addLayer(t("edit.paste"));
         this.engine.setLayerRgba(idx, buf);

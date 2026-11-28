@@ -761,10 +761,11 @@ pub extern "C" fn mya_brush_end(e: u32) -> u32 {
     .unwrap_or(0)
 }
 
-/// 取消笔迹会话（丢弃状态，不补盖章）
+/// 取消笔迹会话（回滚已应用的像素，不补盖章）
 #[no_mangle]
 pub extern "C" fn mya_brush_cancel(e: u32) -> u32 {
     with_engine(e, |eng| {
+        eng.history.cancel_restore(&mut eng.doc);
         eng.stroke_session = None;
         1
     })
@@ -1292,7 +1293,7 @@ pub extern "C" fn mya_transform_layer(
     .unwrap_or(0)
 }
 
-/// 对选区内像素做变换（自由变换选区内容）
+/// 对选区内像素做变换（自由变换选区内容）：先清除旧位置，再从快照采样
 #[no_mangle]
 pub extern "C" fn mya_transform_selection(
     e: u32,
@@ -1308,7 +1309,9 @@ pub extern "C" fn mya_transform_selection(
     with_engine(e, |eng| {
         let m = eng.doc.selection.clone();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
-            transform::transform(&mut l.raster, Some(&m), cx, cy, sx, sy, rot, tx, ty);
+            let src = l.raster.clone();
+            selection::clear_pixels(&mut l.raster, &m);
+            transform::transform_with_source(&mut l.raster, &src, Some(&m), cx, cy, sx, sy, rot, tx, ty);
             1
         } else {
             0
@@ -1330,9 +1333,15 @@ pub extern "C" fn mya_bucket_fill(
     color: u32,
 ) -> u32 {
     with_engine(e, |eng| {
+        let m = if eng.doc.sel_active {
+            Some(eng.doc.selection.clone())
+        } else {
+            None
+        };
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             fill::bucket(
                 &mut l.raster,
+                m.as_ref(),
                 x.floor() as u32,
                 y.floor() as u32,
                 tolerance,
@@ -1671,6 +1680,7 @@ pub extern "C" fn mya_mask_end(e: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_mask_cancel(e: u32) -> u32 {
     with_engine(e, |eng| {
+        eng.history.cancel_restore(&mut eng.doc);
         eng.mask_scratch = None;
         1
     })

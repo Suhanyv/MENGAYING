@@ -43,7 +43,10 @@ export class MoveTool extends Tool {
   onKeyDown(e: KeyboardEvent): boolean {
     if (e.key === "Escape" && this.dragging) {
       this.dragging = false;
+      const snap = this.snapshot;
       this.snapshot = null;
+      // 回滚已移动的像素
+      if (snap) this.app.engine_setLayerRgba(snap);
       this.app.cancelStroke();
       return true;
     }

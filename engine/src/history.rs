@@ -53,6 +53,15 @@ impl History {
         self.pending = None;
     }
 
+    /// 取消挂起事务并恢复其快照（笔画/移动中途取消时回滚已应用的像素）
+    pub fn cancel_restore(&mut self, doc: &mut Document) {
+        if let Some(before) = self.pending.take() {
+            if let Some(restored) = Document::from_bytes(&before) {
+                *doc = restored;
+            }
+        }
+    }
+
     pub fn undo(&mut self, doc: &mut Document) -> bool {
         let Some(e) = self.undo.pop() else {
             return false;
