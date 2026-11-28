@@ -201,8 +201,8 @@ input[type="range"] {
   position: relative;
   flex: 1;
   min-height: 0;
-  /* 画布外区域：左半淡蓝、右半粉 */
-  background: linear-gradient(90deg, #cfe4f7 50%, #fbd9e4 50%);
+  /* 画布外区域：蓝 → 粉 渐变 */
+  background: linear-gradient(135deg, #cfe4f7 0%, #9fc3f0 45%, #f2a9c6 100%);
   overflow: hidden;
 }
 
