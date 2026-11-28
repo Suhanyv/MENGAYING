@@ -1,4 +1,4 @@
-//! 画笔工具：圆形笔触、软边衰减、沿路径等距插值（笔迹会话支持实时预览）
+//! 画笔工具：圆形笔触、软边衰减、中点贝塞尔平滑 + 沿路径等距插值
 
 use crate::mask::Mask;
 use crate::raster::Raster;
@@ -98,14 +98,18 @@ pub fn stamp(
     }
 }
 
-/// 笔迹会话：跨多次 append 保持等距盖章状态（实时预览用）
+/// 笔迹会话：输入原始点 → 中点贝塞尔平滑 → 沿路径等距盖章
 pub struct StrokeSession {
     pub params: BrushParams,
     pub radius: f32,
     pub max_step: f32,
-    pub last: BrushPoint,
-    pub carry: f32,
-    pub started: bool,
+    /// 上一个已输出的路径点（等距盖章基准）
+    last_emitted: Option<BrushPoint>,
+    carry: f32,
+    /// 平滑状态
+    first: Option<BrushPoint>,
+    prev: Option<BrushPoint>,
+    last_mid: Option<BrushPoint>,
 }
 
 impl StrokeSession {
@@ -116,9 +120,11 @@ impl StrokeSession {
             params,
             radius,
             max_step,
-            last: pt,
+            last_emitted: None,
             carry: 0.0,
-            started: false,
+            first: Some(pt),
+            prev: None,
+            last_mid: None,
         }
     }
 
@@ -137,38 +143,86 @@ impl StrokeSession {
         );
     }
 
-    /// 追加路径点：沿折线按等距（max_step）盖章，绝不重复盖章
-    pub fn append(&mut self, raster: &mut Raster, mask: Option<&Mask>, pts: &[BrushPoint]) {
+    /// 沿已生成的平滑路径点等距盖章（保持跨批次间距连续）
+    fn feed(&mut self, raster: &mut Raster, mask: Option<&Mask>, pts: &[BrushPoint]) {
         for &pt in pts {
-            let dx = pt.x - self.last.x;
-            let dy = pt.y - self.last.y;
-            let seg = (dx * dx + dy * dy).sqrt();
-            if seg < 1e-4 {
-                continue;
+            if let Some(last) = self.last_emitted {
+                let dx = pt.x - last.x;
+                let dy = pt.y - last.y;
+                let seg = (dx * dx + dy * dy).sqrt();
+                if seg < 1e-4 {
+                    continue;
+                }
+                let mut t = (self.max_step - self.carry) / seg;
+                while t < 1.0 {
+                    let x = last.x + dx * t;
+                    let y = last.y + dy * t;
+                    let pr = last.pressure + (pt.pressure - last.pressure) * t;
+                    self.stamp_at(raster, mask, x, y, pr);
+                    t += self.max_step / seg;
+                }
+                let last_t = t - self.max_step / seg;
+                self.carry = (1.0 - last_t) * seg;
+            } else {
+                self.stamp_at(raster, mask, pt.x, pt.y, pt.pressure);
             }
-            if !self.started {
-                self.stamp_at(raster, mask, self.last.x, self.last.y, self.last.pressure);
-                self.started = true;
-            }
-            let mut t = (self.max_step - self.carry) / seg;
-            while t < 1.0 {
-                let x = self.last.x + dx * t;
-                let y = self.last.y + dy * t;
-                let pr = self.last.pressure + (pt.pressure - self.last.pressure) * t;
-                self.stamp_at(raster, mask, x, y, pr);
-                t += self.max_step / seg;
-            }
-            let last_t = t - self.max_step / seg;
-            self.carry = (1.0 - last_t) * seg;
-            self.last = pt;
+            self.last_emitted = Some(pt);
         }
     }
 
-    /// 结束笔迹：若只点了单点则补一个盖章
+    /// 中点二次贝塞尔段：A(mid0) — 控制点 C(原始点) — D(mid1)
+    fn emit_quad(
+        &mut self,
+        raster: &mut Raster,
+        mask: Option<&Mask>,
+        a: BrushPoint,
+        c: BrushPoint,
+        d: BrushPoint,
+    ) {
+        let dx = d.x - a.x;
+        let dy = d.y - a.y;
+        let chord = (dx * dx + dy * dy).sqrt();
+        let step = self.max_step * 0.5;
+        let n = ((chord / step).ceil() as u32).clamp(2, 2048);
+        let mut out: Vec<BrushPoint> = Vec::with_capacity(n as usize + 1);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let mt = 1.0 - t;
+            let x = mt * mt * a.x + 2.0 * t * mt * c.x + t * t * d.x;
+            let y = mt * mt * a.y + 2.0 * t * mt * c.y + t * t * d.y;
+            let pr = mt * a.pressure + t * d.pressure;
+            out.push(BrushPoint { x, y, pressure: pr });
+        }
+        self.feed(raster, mask, &out);
+    }
+
+    /// 追加原始路径点（内部平滑后等距盖章）
+    pub fn append(&mut self, raster: &mut Raster, mask: Option<&Mask>, pts: &[BrushPoint]) {
+        for &pt in pts {
+            if let Some(prev) = self.prev {
+                let mid = BrushPoint {
+                    x: (prev.x + pt.x) * 0.5,
+                    y: (prev.y + pt.y) * 0.5,
+                    pressure: (prev.pressure + pt.pressure) * 0.5,
+                };
+                if let (Some(f), Some(lm)) = (self.first, self.last_mid) {
+                    self.emit_quad(raster, mask, lm, prev, mid);
+                } else if let Some(f) = self.first {
+                    // 起始段：第一个点 → 第一个中点（直线）
+                    self.feed(raster, mask, &[f, mid]);
+                }
+                self.last_mid = Some(mid);
+            }
+            self.prev = Some(pt);
+        }
+    }
+
+    /// 结束笔迹：收尾（最后中点 → 最后原始点），单点则补盖章
     pub fn finish(&mut self, raster: &mut Raster, mask: Option<&Mask>) {
-        if !self.started {
-            self.stamp_at(raster, mask, self.last.x, self.last.y, self.last.pressure);
-            self.started = true;
+        if let (Some(lm), Some(t)) = (self.last_mid, self.prev) {
+            self.feed(raster, mask, &[lm, t]);
+        } else if let Some(f) = self.first {
+            self.feed(raster, mask, &[f]);
         }
     }
 }
