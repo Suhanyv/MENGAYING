@@ -129,13 +129,19 @@ export class LayersPanel {
     for (let i = n - 1; i >= 0; i--) {
       const row = h("div", "layer-row" + (i === active ? " active" : ""));
       row.dataset.idx = String(i);
-      row.draggable = true;
-      row.addEventListener("dragstart", (e) => {
+      // 拖拽手柄（避免整行 draggable 影响内部滑块）
+      const grip = h("span", "layer-grip", "⋮⋮");
+      grip.draggable = true;
+      grip.addEventListener("dragstart", (e) => {
         this.dragFrom = Array.from(this.list.querySelectorAll(".layer-row")).indexOf(row);
         row.classList.add("dragging");
         e.dataTransfer?.setData("text/plain", String(i));
         if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
       });
+      grip.addEventListener("dragend", () => {
+        row.classList.remove("dragging");
+      });
+      row.appendChild(grip);
 
       const eye = h("button", "layer-eye", eng.layerVisible(i) ? "👁" : "–");
       eye.title = t("layers.visible");

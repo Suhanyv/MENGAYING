@@ -52,6 +52,7 @@ check("mya_add_layer", idx === 1);
 const pts = new Float32Array([10, 10, 1, 20, 12, 1, 30, 10, 1]);
 const ptsBuf = alloc(new Uint8Array(pts.buffer));
 const red = (255 << 24) | (0 << 16) | (0 << 8) | 255;
+const green = (0 << 24) | (255 << 16) | (0 << 8) | 255;
 check("mya_brush_stroke", ex.mya_brush_stroke(e, idx, ptsBuf[0], 3, 8, 1.0, 1.0, red, 0) === 1);
 {
   ex.mya_composite(e, slot);
@@ -166,6 +167,45 @@ const layerCountBefore = ex.mya_layer_count(e);
 const pname = alloc(enc.encode("粘贴"));
 const pasteIdx = ex.mya_clip_paste(e, pname[0], pname[1]);
 check("mya_clip_paste", pasteIdx !== 0xffffffff && ex.mya_layer_count(e) === layerCountBefore + 1);
+
+// ================= 重启恢复后能否作画（回归） =================
+{
+  // 导出工程字节
+  ex.mya_project_bytes(e, slot);
+  const { len, ptr } = readOut(slot);
+  const proj = u8().slice(ptr, ptr + len);
+  const pbuf = alloc(proj);
+  // 模拟重启：新引擎加载工程
+  const e4 = ex.mya_create(4, 4, 0);
+  check("模拟重启加载工程", ex.mya_load_project(e4, pbuf[0], pbuf[1]) === 1);
+  // 恢复后作画
+  const sp = new Float32Array([10, 10, 1, 20, 20, 1]);
+  const sbuf = alloc(new Uint8Array(sp.buffer));
+  check("恢复后 brush_begin", ex.mya_brush_begin(e4, 0, sbuf[0], 2, 10, 1, 1, green, 0) === 1);
+  check("恢复后 brush_append", ex.mya_brush_append(e4, sbuf[0], 2) === 1);
+  check("恢复后 brush_end", ex.mya_brush_end(e4) === 1);
+  ex.mya_composite(e4, slot);
+  {
+    const { len: l2, ptr: p2 } = readOut(slot);
+    const px2 = u8().slice(p2, p2 + l2);
+    let greenFound = false;
+    for (let i = 0; i < px2.length; i += 4) {
+      if (px2[i + 1] > 200 && px2[i + 3] > 200) {
+        greenFound = true;
+        break;
+      }
+    }
+    check("恢复后画出的绿色像素可见", greenFound);
+  }
+  // 恢复后再撤销重做
+  ex.mya_history_begin(e4);
+  ex.mya_brush_stroke(e4, 0, sbuf[0], 2, 10, 1, 1, red, 0);
+  const l2 = alloc(enc.encode("重开"));
+  check("恢复后历史提交", ex.mya_history_commit(e4, l2[0], l2[1]) === 1);
+  check("恢复后撤销", ex.mya_history_undo(e4) === 1);
+  check("恢复后重做", ex.mya_history_redo(e4) === 1);
+  ex.mya_destroy(e4);
+}
 
 ex.mya_destroy(e);
 console.log(failures === 0 ? "\n全部通过 ✔" : `\n${failures} 项失败 ✘`);

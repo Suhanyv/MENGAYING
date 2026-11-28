@@ -1197,6 +1197,8 @@ pub extern "C" fn mya_load_project(e: u32, ptr: u32, len: u32) -> u32 {
             }
             eng.doc = doc;
             eng.reset_buffers();
+            // 加载新文档后清空历史，避免撤销回到旧文档状态
+            eng.history.clear();
             1
         } else {
             0

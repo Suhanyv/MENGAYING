@@ -22,6 +22,7 @@ export default {
   "edit.copy": "Copy",
   "edit.paste": "Paste",
   "edit.freeTransform": "Free Transform",
+  "transform.hint": "Free Transform: drag inside=move, corners=scale, edges=rotate; Enter to apply, Esc to cancel",
   "edit.clearSel": "Clear Selection",
   "edit.fillSel": "Fill Selection…",
   "image.bc": "Brightness/Contrast…",

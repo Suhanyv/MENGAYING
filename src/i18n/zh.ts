@@ -22,6 +22,7 @@ export default {
   "edit.copy": "复制",
   "edit.paste": "粘贴",
   "edit.freeTransform": "自由变换",
+  "transform.hint": "自由变换：内部拖动=平移，角手柄=缩放，边手柄=旋转；Enter 应用，Esc 取消",
   "edit.clearSel": "清除选区内容",
   "edit.fillSel": "填充选区…",
   "image.bc": "亮度/对比度…",

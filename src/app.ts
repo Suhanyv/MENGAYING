@@ -176,6 +176,29 @@ export class App implements AppLike {
     this.startAutosave();
     void this.loadRecent();
     void this.restoreAutosavePrompt();
+    this.installErrorLogger();
+  }
+
+  /** 前端异常记录到 F:\MENGAYINGData\error.log（排查用） */
+  private installErrorLogger(): void {
+    const log = async (msg: string) => {
+      try {
+        if (!isTauri()) return;
+        const { invoke } = await import("@tauri-apps/api/core");
+        const line = `[${new Date().toISOString()}] ${msg}\n`;
+        const enc = new TextEncoder().encode(line);
+        let b64 = bytesToB64(enc);
+        await invoke("append_file", { path: "F:\\MENGAYINGData\\error.log", dataBase64: b64 });
+        void b64;
+      } catch {
+        // 静默
+      }
+    };
+    window.addEventListener("error", (e) => void log(`error: ${e.message} @ ${e.filename}:${e.lineno}`));
+    window.addEventListener("unhandledrejection", (e) => {
+      const r = e.reason;
+      void log(`unhandledrejection: ${r instanceof Error ? r.stack ?? r.message : String(r)}`);
+    });
   }
 
   // ================= 骨架 =================
@@ -416,6 +439,11 @@ export class App implements AppLike {
   }
 
   previewStroke(pts: { x: number; y: number; pressure: number }[], first: boolean): void {
+    // 蒙版编辑状态与图层实际蒙版不同步时（如撤销后）自动回退到普通画笔
+    if (this.state.maskEditing && !this.engine.layerHasMask(this.state.activeLayer)) {
+      this.state.maskEditing = false;
+      this.refreshMaskStatus();
+    }
     if (this.state.maskEditing) {
       if (first) {
         this.engine.maskBegin(this.state.activeLayer, pts, this.brushParams());
@@ -835,7 +863,7 @@ export class App implements AppLike {
     this.docH = h;
     this.viewport.setDocSize(w, h);
     this.overlay.clearSelection();
-    this.state.activeLayer = 0;
+    this.state.activeLayer = Math.max(0, this.engine.layerCount() - 1);
     this.state.maskEditing = false;
     this.refreshMaskStatus();
     this.viewport.fit();
@@ -1042,12 +1070,25 @@ export class App implements AppLike {
 
   undo(): void {
     this.engine.historyCancel();
-    if (this.engine.historyUndo()) this.refresh();
+    if (this.engine.historyUndo()) {
+      this.ensureMaskState();
+      this.refresh();
+    }
   }
 
   redo(): void {
     this.engine.historyCancel();
-    if (this.engine.historyRedo()) this.refresh();
+    if (this.engine.historyRedo()) {
+      this.ensureMaskState();
+      this.refresh();
+    }
+  }
+
+  private ensureMaskState(): void {
+    if (this.state.maskEditing && !this.engine.layerHasMask(this.state.activeLayer)) {
+      this.state.maskEditing = false;
+      this.refreshMaskStatus();
+    }
   }
 
   // ================= 自由变换 =================
@@ -1064,6 +1105,7 @@ export class App implements AppLike {
       center: { x: this.docW / 2, y: this.docH / 2 },
     };
     this.transformMode = null;
+    this.toast(t("transform.hint"));
   }
 
   private transformBox(): { cx: number; cy: number; w: number; h: number; rot: number } {
@@ -1527,7 +1569,9 @@ export class App implements AppLike {
     this.docH = h;
     this.viewport.setDocSize(w, h);
     this.overlay.clearSelection();
-    this.state.activeLayer = 0;
+    this.state.activeLayer = Math.max(0, ne.layerCount() - 1);
+    this.state.maskEditing = false;
+    this.refreshMaskStatus();
     this.state.projectPath = null;
     this.viewport.fit();
     this.refresh();

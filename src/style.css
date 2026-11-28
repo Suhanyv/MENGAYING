@@ -338,6 +338,22 @@ input[type="range"] {
   font-weight: 700;
 }
 
+.layer-grip {
+  flex: none;
+  cursor: grab;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: -1px;
+  padding: 0 2px;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+}
+
+.layer-grip:active {
+  cursor: grabbing;
+}
+
 .layer-eye {
   flex: none;
   width: 20px;

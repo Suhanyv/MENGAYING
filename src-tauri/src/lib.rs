@@ -36,6 +36,23 @@ fn delete_file(path: String) -> Result<(), String> {
     fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))
 }
 
+#[tauri::command]
+fn append_file(path: String, data_base64: String) -> Result<(), String> {
+    use std::io::Write;
+    let bytes = B64
+        .decode(data_base64)
+        .map_err(|e| format!("数据解码失败: {e}"))?;
+    if let Some(parent) = PathBuf::from(&path).parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("打开文件失败: {e}"))?;
+    f.write_all(&bytes).map_err(|e| format!("写入文件失败: {e}"))
+}
+
 // ================= 外部 API 代理 =================
 
 #[derive(serde::Deserialize)]
@@ -135,6 +152,7 @@ pub fn run() {
             write_file_bytes,
             file_exists,
             delete_file,
+            append_file,
             api_request,
             settings_get,
             settings_set

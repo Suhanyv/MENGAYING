@@ -26,10 +26,13 @@ export type CtxRow =
     };
 
 let current: HTMLElement | null = null;
+let cleanup: (() => void) | null = null;
 
 function closeAll(): void {
   current?.remove();
   current = null;
+  cleanup?.();
+  cleanup = null;
 }
 
 export function showContextMenu(x: number, y: number, rows: (CtxRow | "sep")[]): void {
@@ -123,10 +126,9 @@ export function showContextMenu(x: number, y: number, rows: (CtxRow | "sep")[]):
     document.addEventListener("keydown", onKey);
     document.addEventListener("contextmenu", onCtx);
   }, 0);
-  // 清理监听（下次打开时覆盖）
-  menu.addEventListener("close", () => {
+  cleanup = () => {
     document.removeEventListener("mousedown", onDown);
     document.removeEventListener("keydown", onKey);
     document.removeEventListener("contextmenu", onCtx);
-  });
+  };
 }
