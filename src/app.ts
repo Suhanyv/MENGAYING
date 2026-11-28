@@ -28,6 +28,7 @@ import { GradientTool } from "./tools/gradient";
 import { CropTool } from "./tools/crop";
 import { MenuBar, type MenuDef, type MenuEntry } from "./ui/menubar";
 import { showModal, confirm } from "./ui/modal";
+import { showContextMenu, type CtxRow } from "./ui/contextmenu";
 import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
 import { ApiPanel } from "./api/panel";
 import { t, setLang, type Lang } from "./i18n";
@@ -1726,6 +1727,94 @@ export class App implements AppLike {
     setTimeout(() => d.remove(), 2800);
   }
 
+  /** 画布右键快捷参数菜单 */
+  private showCanvasContextMenu(x: number, y: number): void {
+    const s = this.state;
+    const rows: (CtxRow | "sep")[] = [
+      {
+        kind: "slider",
+        label: t("brush.size"),
+        min: 1,
+        max: 500,
+        step: 1,
+        value: s.brushSize,
+        fmt: (v) => String(Math.round(v)),
+        onInput: (v) => {
+          s.brushSize = v;
+          this.refreshBrushUI();
+        },
+      },
+      {
+        kind: "slider",
+        label: t("brush.hardness"),
+        min: 0,
+        max: 100,
+        step: 1,
+        value: Math.round(s.brushHardness * 100),
+        fmt: (v) => Math.round(v) + "%",
+        onInput: (v) => {
+          s.brushHardness = v / 100;
+          this.refreshBrushUI();
+        },
+      },
+      {
+        kind: "slider",
+        label: t("brush.opacity"),
+        min: 0,
+        max: 100,
+        step: 1,
+        value: Math.round(s.brushOpacity * 100),
+        fmt: (v) => Math.round(v) + "%",
+        onInput: (v) => {
+          s.brushOpacity = v / 100;
+          this.refreshBrushUI();
+        },
+      },
+      {
+        kind: "color",
+        label: t("color.fg"),
+        value: s.fg,
+        onChange: (hex) => {
+          s.fg = hex;
+          this.refreshBrushUI();
+        },
+      },
+      {
+        kind: "slider",
+        label: t("dialog.wandTolerance"),
+        min: 0,
+        max: 100,
+        step: 1,
+        value: s.wandTolerance,
+        fmt: (v) => String(Math.round(v)),
+        onInput: (v) => {
+          s.wandTolerance = v;
+        },
+      },
+    ];
+    if (this.engine.layerHasMask(this.state.activeLayer)) {
+      rows.push({
+        kind: "action",
+        label: t(this.state.maskEditing ? "mask.editing" : "mask.edit"),
+        onClick: () => this.toggleMaskAction(),
+      });
+    }
+    rows.push(
+      "sep",
+      { kind: "action", label: t("edit.undo"), shortcut: "Ctrl+Z", disabled: !this.engine.historyCanUndo(), onClick: () => this.undo() },
+      { kind: "action", label: t("edit.redo"), shortcut: "Ctrl+Y", disabled: !this.engine.historyCanRedo(), onClick: () => this.redo() },
+      "sep",
+      { kind: "action", label: t("edit.cut"), shortcut: "Ctrl+X", onClick: () => void this.cutAction() },
+      { kind: "action", label: t("edit.copy"), shortcut: "Ctrl+C", onClick: () => void this.copyAction() },
+      { kind: "action", label: t("edit.paste"), shortcut: "Ctrl+V", onClick: () => void this.pasteAction() },
+      "sep",
+      { kind: "action", label: t("select.all"), onClick: () => this.selectAll() },
+      { kind: "action", label: t("select.none"), onClick: () => this.selectNone() },
+      { kind: "action", label: t("select.invert"), onClick: () => this.selectInvert() },
+    );
+    showContextMenu(x, y, rows);
+  }
+
   // ================= 输入 =================
 
   private posFromEvent(e: PointerEvent | WheelEvent): { doc: Vec2; screen: Vec2 } {
@@ -1784,7 +1873,11 @@ export class App implements AppLike {
       const p = this.posFromEvent(e as unknown as PointerEvent);
       this.activeTool.onDblClick(e, p.doc, p.screen);
     });
-    this.overlayCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    this.overlayCanvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const p = this.posFromEvent(e);
+      this.showCanvasContextMenu(p.screen.x, p.screen.y);
+    });
     this.overlayCanvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       const p = this.posFromEvent(e);
