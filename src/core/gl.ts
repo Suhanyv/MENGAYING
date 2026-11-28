@@ -10,6 +10,7 @@ export class GLView {
   private uRect: WebGLUniformLocation;
   private uSize: WebGLUniformLocation;
   private uTex: WebGLUniformLocation;
+  private uDocPx: WebGLUniformLocation;
 
   constructor(private canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
@@ -46,10 +47,15 @@ export class GLView {
       precision highp float;
       in vec2 vUV;
       uniform sampler2D uTex;
+      uniform vec2 uDocPx;   // 文档像素尺寸（棋盘格用）
       out vec4 fragColor;
       void main() {
+        vec2 px = vUV * uDocPx;
+        float chk = mod(floor(px.x / 8.0) + floor(px.y / 8.0), 2.0);
+        vec3 checker = mix(vec3(0.137, 0.141, 0.161), vec3(0.114, 0.118, 0.137), chk);
         vec4 c = texture(uTex, vUV);
-        fragColor = vec4(c.rgb * c.a, c.a); // 预乘
+        vec3 rgb = mix(checker, c.rgb, c.a); // 透明像素显示棋盘格
+        fragColor = vec4(rgb, 1.0);
       }`,
     );
     gl.compileShader(fs);
@@ -74,6 +80,7 @@ export class GLView {
     this.uRect = gl.getUniformLocation(this.program, "uRect")!;
     this.uSize = gl.getUniformLocation(this.program, "uSize")!;
     this.uTex = gl.getUniformLocation(this.program, "uTex")!;
+    this.uDocPx = gl.getUniformLocation(this.program, "uDocPx")!;
 
     gl.useProgram(this.program);
     gl.uniform1i(this.uTex, 0);
@@ -125,6 +132,7 @@ export class GLView {
     const hh = rect.h / ch;
     gl.uniform2f(this.uRect, cx, cy);
     gl.uniform2f(this.uSize, hw, hh);
+    gl.uniform2f(this.uDocPx, this.texW, this.texH);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disable(gl.BLEND);
   }
