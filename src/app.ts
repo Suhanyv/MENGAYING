@@ -1,0 +1,1151 @@
+// MENGAYING 应用总控：UI 编排、输入路由、菜单动作、渲染循环
+
+import {
+  Engine,
+  WasmExports,
+  createEngine,
+  createEngineFromImage,
+  packColor,
+  hexToRgb,
+  MERGED,
+  FAIL,
+  type BrushParams,
+  type TextMetaJS,
+} from "./engine/bridge";
+import { Viewport, type Vec2 } from "./core/viewport";
+import { GLView } from "./core/gl";
+import { Overlay } from "./core/overlay";
+import { type Tool, type AppLike } from "./tools/tool";
+import { BrushTool, EraserTool } from "./tools/brush";
+import { RectSelectTool, EllipseSelectTool, LassoTool } from "./tools/select";
+import { WandTool } from "./tools/wand";
+import { TextTool } from "./tools/text";
+import { EyedropperTool } from "./tools/eyedropper";
+import { HandTool, ZoomTool } from "./tools/hand";
+import { MenuBar, type MenuDef } from "./ui/menubar";
+import { showModal, confirm } from "./ui/modal";
+import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
+import { ApiPanel } from "./api/panel";
+import { t, setLang, type Lang } from "./i18n";
+import { isTauri, b64ToBytes, bytesToB64 } from "./util";
+
+const TOOL_CTORS = [
+  BrushTool,
+  EraserTool,
+  EyedropperTool,
+  RectSelectTool,
+  EllipseSelectTool,
+  LassoTool,
+  WandTool,
+  TextTool,
+  HandTool,
+  ZoomTool,
+] as const;
+
+const TOOL_GLYPHS: Record<string, string> = {
+  brush: "B",
+  eraser: "E",
+  eyedropper: "I",
+  rectSel: "M",
+  ellipseSel: "O",
+  lasso: "L",
+  wand: "W",
+  text: "T",
+  hand: "H",
+  zoom: "Z",
+};
+
+const SHORTCUT_TOOLS: Record<string, string> = {
+  b: "brush",
+  e: "eraser",
+  i: "eyedropper",
+  m: "rectSel",
+  o: "ellipseSel",
+  l: "lasso",
+  w: "wand",
+  t: "text",
+  h: "hand",
+  z: "zoom",
+};
+
+export class App implements AppLike {
+  engine: Engine;
+  readonly viewport: Viewport;
+  readonly overlay: Overlay;
+  state = {
+    fg: "#1e90ff",
+    bg: "#ffffff",
+    brushSize: 12,
+    brushHardness: 0.8,
+    brushOpacity: 1,
+    wandTolerance: 24,
+    activeLayer: 0,
+    projectPath: null as string | null,
+  };
+
+  private gl: GLView;
+  private tools = new Map<string, Tool>();
+  private activeTool: Tool;
+  private compositeBuf: Uint8Array = new Uint8Array(0);
+  private compositeW = 0;
+  private compositeH = 0;
+  private docW = 1920;
+  private docH = 1080;
+  private lastMouseDoc: Vec2 = { x: 0, y: 0 };
+  private raf = 0;
+  private t0 = performance.now();
+  private dpr = Math.min(window.devicePixelRatio || 1, 2);
+  private panState: { last: Vec2 } | null = null;
+  private editingTextLayer: number | null = null;
+  private firstLayout = true;
+
+  // DOM
+  private menubarSlot!: HTMLElement;
+  private toolrail!: HTMLElement;
+  private right!: HTMLElement;
+  private canvasWrap!: HTMLDivElement;
+  private glCanvas!: HTMLCanvasElement;
+  private overlayCanvas!: HTMLCanvasElement;
+  private statusZoom!: HTMLSpanElement;
+  private statusPos!: HTMLSpanElement;
+  private statusSize!: HTMLSpanElement;
+  private layersPanel!: LayersPanel;
+  private brushPanel!: BrushPanel;
+  private colorPanel!: ColorPanel;
+  private historyPanel!: HistoryPanel;
+
+  constructor(private root: HTMLElement, private ex: WasmExports) {
+    this.engine = createEngine(ex, 1920, 1080, 0)!;
+    this.viewport = new Viewport(1920, 1080);
+    this.buildSkeleton();
+    this.overlay = new Overlay(this.overlayCanvas);
+    this.gl = new GLView(this.glCanvas);
+
+    for (const C of TOOL_CTORS) {
+      const tool = new C(this);
+      this.tools.set(tool.id, tool);
+    }
+    this.activeTool = this.tools.get("brush")!;
+    this.activeTool.onActivate();
+
+    this.buildChrome();
+    this.bindInput();
+    this.resize();
+    this.refresh();
+    this.startFrame();
+  }
+
+  // ================= 骨架 =================
+
+  private buildSkeleton(): void {
+    this.root.innerHTML = "";
+    this.root.className = "app";
+
+    this.menubarSlot = document.createElement("div");
+    this.menubarSlot.className = "menubar-slot";
+
+    const main = document.createElement("div");
+    main.className = "main";
+
+    this.toolrail = document.createElement("div");
+    this.toolrail.className = "toolrail";
+
+    const center = document.createElement("div");
+    center.className = "center";
+    this.canvasWrap = document.createElement("div");
+    this.canvasWrap.className = "canvas-wrap";
+    this.glCanvas = document.createElement("canvas");
+    this.glCanvas.className = "gl-canvas";
+    this.overlayCanvas = document.createElement("canvas");
+    this.overlayCanvas.className = "overlay-canvas";
+    this.canvasWrap.append(this.glCanvas, this.overlayCanvas);
+    center.appendChild(this.canvasWrap);
+
+    const statusbar = document.createElement("div");
+    statusbar.className = "statusbar";
+    const sp1 = document.createElement("span");
+    sp1.append(document.createTextNode(t("status.size") + ": "));
+    this.statusSize = document.createElement("span");
+    sp1.appendChild(this.statusSize);
+    const sp2 = document.createElement("span");
+    sp2.append(document.createTextNode(t("status.pos") + ": "));
+    this.statusPos = document.createElement("span");
+    sp2.appendChild(this.statusPos);
+    const sp3 = document.createElement("span");
+    sp3.append(document.createTextNode(t("status.zoom") + ": "));
+    this.statusZoom = document.createElement("span");
+    sp3.appendChild(this.statusZoom);
+    statusbar.append(sp1, sp2, sp3);
+    center.appendChild(statusbar);
+
+    this.right = document.createElement("div");
+    this.right.className = "right";
+
+    main.append(this.toolrail, center, this.right);
+    this.root.append(this.menubarSlot, main);
+
+    const ro = new ResizeObserver(() => this.resize());
+    ro.observe(this.canvasWrap);
+  }
+
+  /** 可重建的 UI（菜单/工具条/面板，语言切换时重建） */
+  private buildChrome(): void {
+    this.menubarSlot.innerHTML = "";
+    new MenuBar(this.menubarSlot, this.buildMenus());
+
+    this.toolrail.innerHTML = "";
+    for (const [id] of this.tools) {
+      const b = document.createElement("button");
+      b.className = "tool-btn" + (id === this.activeTool.id ? " active" : "");
+      b.textContent = TOOL_GLYPHS[id] ?? "?";
+      b.title = t(`tool.${id}`);
+      b.addEventListener("click", () => this.setTool(id));
+      this.toolrail.appendChild(b);
+    }
+
+    this.right.innerHTML = "";
+    const mk = () => {
+      const d = document.createElement("div");
+      d.className = "panel-box";
+      this.right.appendChild(d);
+      return d;
+    };
+    const colorBox = mk();
+    const brushBox = mk();
+    const layersBox = mk();
+    const historyBox = mk();
+    const apiBox = mk();
+    this.colorPanel = new ColorPanel(colorBox, this);
+    this.brushPanel = new BrushPanel(brushBox, this);
+    this.layersPanel = new LayersPanel(layersBox, this);
+    this.historyPanel = new HistoryPanel(historyBox, this);
+    void new ApiPanel(apiBox, this);
+
+    this.overlayCanvas.style.cursor = this.activeTool.cursor;
+  }
+
+  // ================= 渲染循环 =================
+
+  private startFrame(): void {
+    const loop = (now: number) => {
+      const time = (now - this.t0) / 1000;
+      const rect = this.viewport.docRect();
+      this.gl.draw({
+        x: rect.x * this.dpr,
+        y: rect.y * this.dpr,
+        w: rect.w * this.dpr,
+        h: rect.h * this.dpr,
+      });
+      this.overlay.clear();
+      this.overlay.drawAnts(rect, time);
+      this.activeTool.drawPreview(this.overlay.ctx);
+      this.statusZoom.textContent = Math.round(this.viewport.scale * 100) + "%";
+      this.statusPos.textContent = `${Math.round(this.lastMouseDoc.x)}, ${Math.round(this.lastMouseDoc.y)}`;
+      this.raf = requestAnimationFrame(loop);
+    };
+    this.raf = requestAnimationFrame(loop);
+  }
+
+  private resize(): void {
+    const r = this.canvasWrap.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return;
+    this.overlay.resize(r.width, r.height, this.dpr);
+    this.gl.resize(r.width * this.dpr, r.height * this.dpr);
+    this.glCanvas.style.width = r.width + "px";
+    this.glCanvas.style.height = r.height + "px";
+    this.viewport.resizeCanvas(r.width, r.height);
+    if (this.firstLayout) {
+      this.firstLayout = false;
+      this.viewport.fit();
+    }
+    this.viewport.clampPan();
+  }
+
+  // ================= 刷新 =================
+
+  /** 全量刷新：复合 + 上传 + 选区 + 面板 */
+  refresh(): void {
+    this.compositeBuf = this.engine.composite();
+    this.compositeW = this.docW;
+    this.compositeH = this.docH;
+    this.gl.upload(this.compositeBuf, this.docW, this.docH);
+    this.refreshSelection();
+    this.refreshPanels();
+  }
+
+  /** 仅重新合成上传（拖动滑块等高频场景） */
+  requestRender(): void {
+    this.compositeBuf = this.engine.composite();
+    this.gl.upload(this.compositeBuf, this.docW, this.docH);
+  }
+
+  refreshPanels(): void {
+    this.layersPanel?.render();
+    this.historyPanel?.render();
+    this.brushPanel?.render();
+  }
+
+  refreshLayers(): void {
+    this.layersPanel?.render();
+  }
+
+  refreshHistory(): void {
+    this.historyPanel?.render();
+  }
+
+  refreshBrushUI(): void {
+    this.brushPanel?.render();
+  }
+
+  refreshSelection(): void {
+    if (this.engine.selActive()) {
+      this.overlay.setSelectionMask(this.engine.selMask(), this.docW, this.docH);
+    } else {
+      this.overlay.clearSelection();
+    }
+  }
+
+  // ================= 提交包装 =================
+
+  commit(label: string, fn: () => void): void {
+    this.engine.historyBegin();
+    fn();
+    this.engine.historyCommit(label);
+    this.refresh();
+  }
+
+  // ================= AppLike 实现 =================
+
+  brushParams(): BrushParams {
+    const [r, g, b] = hexToRgb(this.state.fg);
+    return {
+      size: this.state.brushSize,
+      hardness: this.state.brushHardness,
+      opacity: this.state.brushOpacity,
+      color: packColor(r, g, b),
+      erase: this.activeTool.id === "eraser",
+    };
+  }
+
+  beginStroke(): void {
+    this.engine.historyBegin();
+  }
+
+  commitStroke(pts: { x: number; y: number; pressure: number }[]): void {
+    if (pts.length === 0) {
+      this.engine.historyCancel();
+      this.refresh();
+      return;
+    }
+    this.engine.brushStroke(this.state.activeLayer, pts, this.brushParams());
+    this.engine.historyCommit(t("tool.brush"));
+    this.refresh();
+  }
+
+  applySelShape(kind: 0 | 1, a: Vec2, b: Vec2, mode: number): void {
+    this.engine.selShape(kind, a.x, a.y, b.x, b.y, mode);
+    this.refreshSelection();
+  }
+
+  applySelLasso(pts: Vec2[], mode: number): void {
+    this.engine.selLasso(pts, mode);
+    this.refreshSelection();
+  }
+
+  applySelWand(x: number, y: number, nonContiguous: boolean, _mode: number): void {
+    this.engine.selWand(this.state.activeLayer, x, y, this.state.wandTolerance, !nonContiguous, false);
+    this.refreshSelection();
+  }
+
+  sampleColorAt(x: number, y: number): [number, number, number] | null {
+    const xi = Math.floor(x);
+    const yi = Math.floor(y);
+    if (xi < 0 || yi < 0 || xi >= this.compositeW || yi >= this.compositeH) return null;
+    const i = (yi * this.compositeW + xi) * 4;
+    return [this.compositeBuf[i], this.compositeBuf[i + 1], this.compositeBuf[i + 2]];
+  }
+
+  selModeFromEvent(e: PointerEvent | KeyboardEvent): number {
+    if (e.shiftKey && e.altKey) return 3;
+    if (e.altKey) return 2;
+    if (e.shiftKey) return 1;
+    return 0;
+  }
+
+  // ================= 工具 =================
+
+  setTool(id: string): void {
+    const tool = this.tools.get(id);
+    if (!tool || tool === this.activeTool) return;
+    this.activeTool.onDeactivate();
+    this.activeTool = tool;
+    this.activeTool.onActivate();
+    this.overlayCanvas.style.cursor = tool.cursor;
+    this.toolrail.querySelectorAll(".tool-btn").forEach((b) => {
+      const el = b as HTMLElement;
+      el.classList.toggle("active", el.textContent === (TOOL_GLYPHS[id] ?? "?") && el.title === t(`tool.${id}`));
+    });
+  }
+
+  // ================= 文本 =================
+
+  private rasterizeText(
+    text: string,
+    fontFamily: string,
+    fontSize: number,
+    colorHex: string,
+  ): { data: Uint8Array; w: number; h: number } {
+    const c = document.createElement("canvas");
+    const ctx = c.getContext("2d")!;
+    const font = `${fontSize}px ${fontFamily}`;
+    ctx.font = font;
+    const m = ctx.measureText(text);
+    const pad = 3;
+    const w = Math.max(4, Math.ceil(m.width) + pad * 2 + 2);
+    const h = Math.max(4, Math.ceil(fontSize * 1.5) + 2);
+    c.width = w;
+    c.height = h;
+    ctx.font = font;
+    ctx.textBaseline = "top";
+    ctx.fillStyle = colorHex;
+    ctx.fillText(text, pad, pad);
+    return { data: new Uint8Array(ctx.getImageData(0, 0, w, h).data.buffer), w, h };
+  }
+
+  private makeDocBuffer(x: number, y: number, src: Uint8Array, w: number, h: number): Uint8Array {
+    const buf = new Uint8Array(this.docW * this.docH * 4);
+    const x0 = Math.round(x);
+    const y0 = Math.round(y);
+    const cw = Math.max(0, Math.min(w, this.docW - x0));
+    const ch = Math.max(0, Math.min(h, this.docH - y0));
+    for (let j = 0; j < ch; j++) {
+      for (let i = 0; i < cw; i++) {
+        const si = (j * w + i) * 4;
+        const di = ((y0 + j) * this.docW + (x0 + i)) * 4;
+        buf[di] = src[si];
+        buf[di + 1] = src[si + 1];
+        buf[di + 2] = src[si + 2];
+        buf[di + 3] = src[si + 3];
+      }
+    }
+    return buf;
+  }
+
+  openTextEditor(x: number, y: number, editExisting = false): void {
+    const eng = this.engine;
+    const existing =
+      editExisting && eng.layerIsText(this.state.activeLayer)
+        ? eng.layerTextMeta(this.state.activeLayer)
+        : null;
+    const editingIdx = existing ? this.state.activeLayer : null;
+
+    const sp = this.viewport.docToScreen(x, y);
+    const ed = document.createElement("div");
+    ed.className = "text-editor";
+
+    const ta = document.createElement("textarea");
+    ta.rows = 1;
+    ta.placeholder = t("text.placeholder");
+    if (existing) ta.value = existing.text;
+
+    const sizeInput = document.createElement("input");
+    sizeInput.type = "number";
+    sizeInput.min = "6";
+    sizeInput.max = "512";
+    sizeInput.value = String(existing?.fontSize ?? 32);
+    sizeInput.title = t("text.edit");
+
+    const colorInput = document.createElement("input");
+    colorInput.type = "color";
+    colorInput.value = existing?.color ?? this.state.fg;
+
+    const fontInput = document.createElement("input");
+    fontInput.type = "text";
+    fontInput.value = existing?.fontFamily ?? "Microsoft YaHei, sans-serif";
+    fontInput.title = t("text.font");
+
+    const ok = document.createElement("button");
+    ok.textContent = t("dialog.ok");
+    ok.className = "primary";
+    const cancel = document.createElement("button");
+    cancel.textContent = t("dialog.cancel");
+
+    ed.append(ta, sizeInput, colorInput, fontInput, ok, cancel);
+    ed.style.left = Math.max(4, sp.x) + "px";
+    ed.style.top = Math.max(4, sp.y) + "px";
+    this.canvasWrap.appendChild(ed);
+    this.editingTextLayer = editingIdx;
+
+    const cleanup = () => {
+      ed.remove();
+      this.editingTextLayer = null;
+    };
+
+    const commitText = () => {
+      const text = ta.value;
+      const fontSize = Math.max(6, Number(sizeInput.value) || 32);
+      const color = colorInput.value;
+      const family = fontInput.value.trim() || "Microsoft YaHei, sans-serif";
+      const editing = this.editingTextLayer;
+      if (text.trim()) {
+        const r = this.rasterizeText(text, family, fontSize, color);
+        const meta: TextMetaJS = {
+          kind: "text",
+          text,
+          fontFamily: family,
+          fontSize,
+          color,
+          x: editing !== null && existing ? existing.x : x,
+          y: editing !== null && existing ? existing.y : y,
+        };
+        this.commit(t("tool.text"), () => {
+          if (editing !== null) {
+            eng.updateTextLayer(editing, {
+              ...meta,
+              pixels: this.makeDocBuffer(meta.x, meta.y, r.data, r.w, r.h),
+              w: this.docW,
+              h: this.docH,
+            });
+          } else {
+            const idx = eng.addTextLayer({
+              ...meta,
+              pixels: this.makeDocBuffer(meta.x, meta.y, r.data, r.w, r.h),
+              w: this.docW,
+              h: this.docH,
+            });
+            if (idx !== FAIL) this.state.activeLayer = idx;
+          }
+        });
+      }
+      cleanup();
+    };
+
+    ok.addEventListener("click", commitText);
+    cancel.addEventListener("click", cleanup);
+    ta.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) commitText();
+      if (e.key === "Escape") cleanup();
+    });
+    ta.focus();
+  }
+
+  // ================= 图层动作 =================
+
+  addLayerAction(): void {
+    this.commit(t("layers.add"), () => {
+      const idx = this.engine.addLayer();
+      this.state.activeLayer = idx;
+    });
+  }
+
+  duplicateLayerAction(): void {
+    this.commit(t("layers.duplicate"), () => {
+      const idx = this.engine.duplicateLayer(this.state.activeLayer);
+      if (idx !== FAIL) this.state.activeLayer = idx;
+    });
+  }
+
+  deleteLayerAction(): void {
+    this.commit(t("layers.delete"), () => {
+      if (this.engine.deleteLayer(this.state.activeLayer)) {
+        this.state.activeLayer = Math.max(0, Math.min(this.state.activeLayer, this.engine.layerCount() - 1));
+      }
+    });
+  }
+
+  moveLayerAction(dir: 1 | -1): void {
+    const i = this.state.activeLayer;
+    const to = i + dir;
+    if (to < 0 || to >= this.engine.layerCount()) return;
+    this.commit(t(dir === 1 ? "layers.up" : "layers.down"), () => {
+      if (this.engine.moveLayer(i, to)) this.state.activeLayer = to;
+    });
+  }
+
+  mergeDownAction(): void {
+    const i = this.state.activeLayer;
+    if (i <= 0) return;
+    this.commit(t("layers.mergeDown"), () => {
+      if (this.engine.mergeDown(i)) this.state.activeLayer = i - 1;
+    });
+  }
+
+  flattenAction(): void {
+    this.commit(t("layers.flatten"), () => {
+      this.engine.flatten();
+      this.state.activeLayer = 0;
+    });
+  }
+
+  // ================= 菜单 =================
+
+  private buildMenus(): MenuDef[] {
+    return [
+      {
+        id: "file",
+        label: t("menu.file"),
+        entries: [
+          { key: "new", label: t("file.new"), shortcut: "Ctrl+N", action: () => this.newDocumentDialog() },
+          { key: "open", label: t("file.open"), shortcut: "Ctrl+O", action: () => void this.openImageAction() },
+          { key: "openProject", label: t("file.openProject"), action: () => void this.openProjectAction() },
+          "sep",
+          { key: "save", label: t("file.saveProject"), shortcut: "Ctrl+S", action: () => void this.saveProjectAction(false) },
+          { key: "saveAs", label: t("file.saveProjectAs"), shortcut: "Ctrl+Shift+S", action: () => void this.saveProjectAction(true) },
+          "sep",
+          { key: "import", label: t("file.import"), action: () => void this.importImageAction() },
+          { key: "exportPng", label: t("file.exportPng"), shortcut: "Ctrl+E", action: () => void this.exportAction("png") },
+          { key: "exportJpg", label: t("file.exportJpg"), action: () => void this.exportAction("jpg") },
+        ],
+      },
+      {
+        id: "edit",
+        label: t("menu.edit"),
+        entries: [
+          { key: "undo", label: t("edit.undo"), shortcut: "Ctrl+Z", action: () => this.undo() },
+          { key: "redo", label: t("edit.redo"), shortcut: "Ctrl+Y", action: () => this.redo() },
+          "sep",
+          { key: "clearSel", label: t("edit.clearSel"), shortcut: "Del", action: () => this.clearSelectionContent() },
+          { key: "fillSel", label: t("edit.fillSel"), action: () => this.fillSelectionDialog() },
+        ],
+      },
+      {
+        id: "image",
+        label: t("menu.image"),
+        entries: [
+          { key: "bc", label: t("image.bc"), action: () => this.bcDialog() },
+          { key: "hsl", label: t("image.hsl"), action: () => this.hslDialog() },
+          { key: "blur", label: t("image.blur"), action: () => this.blurDialog() },
+        ],
+      },
+      {
+        id: "select",
+        label: t("menu.select"),
+        entries: [
+          { key: "all", label: t("select.all"), shortcut: "Ctrl+A", action: () => this.selectAll() },
+          { key: "none", label: t("select.none"), shortcut: "Ctrl+D", action: () => this.selectNone() },
+          { key: "invert", label: t("select.invert"), shortcut: "Ctrl+Shift+I", action: () => this.selectInvert() },
+        ],
+      },
+      {
+        id: "view",
+        label: t("menu.view"),
+        entries: [
+          { key: "in", label: t("view.zoomIn"), shortcut: "+", action: () => this.zoomCenter(1.25) },
+          { key: "out", label: t("view.zoomOut"), shortcut: "-", action: () => this.zoomCenter(0.8) },
+          { key: "actual", label: t("view.actual"), action: () => this.zoomActual() },
+          { key: "fit", label: t("view.fit"), shortcut: "Ctrl+0", action: () => this.viewport.fit() },
+        ],
+      },
+      {
+        id: "language",
+        label: t("menu.language"),
+        entries: [
+          { key: "zh", label: t("lang.zh"), action: () => this.setLanguage("zh") },
+          { key: "en", label: t("lang.en"), action: () => this.setLanguage("en") },
+        ],
+      },
+      {
+        id: "help",
+        label: t("menu.help"),
+        entries: [{ key: "about", label: t("help.about"), action: () => this.about() }],
+      },
+    ];
+  }
+
+  setLanguage(l: Lang): void {
+    setLang(l);
+    this.buildChrome();
+    this.refreshPanels();
+  }
+
+  about(): void {
+    confirm(t("help.about"), t("about.text"), () => {});
+  }
+
+  // ================= 历史 =================
+
+  undo(): void {
+    if (this.engine.historyUndo()) this.refresh();
+  }
+
+  redo(): void {
+    if (this.engine.historyRedo()) this.refresh();
+  }
+
+  // ================= 选区动作 =================
+
+  selectAll(): void {
+    this.engine.selSetAll();
+    this.refreshSelection();
+  }
+
+  selectNone(): void {
+    this.engine.selSetNone();
+    this.refreshSelection();
+  }
+
+  selectInvert(): void {
+    this.engine.selInvert();
+    this.refreshSelection();
+  }
+
+  clearSelectionContent(): void {
+    if (!this.engine.selActive()) return;
+    this.commit(t("edit.clearSel"), () => this.engine.selClear(this.state.activeLayer));
+  }
+
+  fillSelectionDialog(): void {
+    if (!this.engine.selActive()) return;
+    showModal({
+      title: t("edit.fillSel"),
+      fields: [{ key: "color", label: t("dialog.fillColor"), type: "color", value: this.state.fg }],
+      onSubmit: (v) => {
+        const [r, g, b] = hexToRgb(String(v.color));
+        this.commit(t("edit.fillSel"), () => this.engine.selFill(this.state.activeLayer, packColor(r, g, b)));
+      },
+    });
+  }
+
+  // ================= 滤镜 =================
+
+  bcDialog(): void {
+    showModal({
+      title: t("image.bc"),
+      fields: [
+        { key: "b", label: t("dialog.bcBrightness"), type: "range", value: 0, min: -100, max: 100 },
+        { key: "c", label: t("dialog.bcContrast"), type: "range", value: 0, min: -100, max: 100 },
+      ],
+      onSubmit: (v) =>
+        this.commit(t("image.bc"), () =>
+          this.engine.filterBC(this.state.activeLayer, Number(v.b), Number(v.c)),
+        ),
+    });
+  }
+
+  hslDialog(): void {
+    showModal({
+      title: t("image.hsl"),
+      fields: [
+        { key: "hue", label: t("dialog.hue"), type: "range", value: 0, min: -180, max: 180 },
+        { key: "sat", label: t("dialog.saturation"), type: "range", value: 0, min: -100, max: 100 },
+        { key: "light", label: t("dialog.lightness"), type: "range", value: 0, min: -100, max: 100 },
+      ],
+      onSubmit: (v) =>
+        this.commit(t("image.hsl"), () =>
+          this.engine.filterHSL(this.state.activeLayer, Number(v.hue), Number(v.sat), Number(v.light)),
+        ),
+    });
+  }
+
+  blurDialog(): void {
+    showModal({
+      title: t("image.blur"),
+      fields: [{ key: "r", label: t("dialog.radius"), type: "number", value: 5, min: 0.5, max: 64, step: 0.5 }],
+      onSubmit: (v) =>
+        this.commit(t("image.blur"), () =>
+          this.engine.filterBlur(this.state.activeLayer, Number(v.r)),
+        ),
+    });
+  }
+
+  // ================= 视图 =================
+
+  zoomCenter(factor: number): void {
+    this.viewport.zoomAt(this.viewport.canvasW / 2, this.viewport.canvasH / 2, factor);
+    this.viewport.clampPan();
+  }
+
+  zoomActual(): void {
+    this.viewport.scale = 1;
+    this.viewport.center();
+    this.viewport.clampPan();
+  }
+
+  // ================= 文件 =================
+
+  newDocumentDialog(): void {
+    showModal({
+      title: t("dialog.newTitle"),
+      fields: [
+        { key: "w", label: t("dialog.width"), type: "number", value: 1920, min: 1, max: 8192 },
+        { key: "h", label: t("dialog.height"), type: "number", value: 1080, min: 1, max: 8192 },
+        {
+          key: "bg",
+          label: t("dialog.bg"),
+          type: "select",
+          value: "transparent",
+          options: [
+            { value: "transparent", label: t("dialog.bgTransparent") },
+            { value: "white", label: t("dialog.bgWhite") },
+            { value: "black", label: t("dialog.bgBlack") },
+          ],
+        },
+      ],
+      onSubmit: (v) => {
+        const w = Math.min(8192, Math.max(1, Number(v.w) || 1920));
+        const h = Math.min(8192, Math.max(1, Number(v.h) || 1080));
+        const bg =
+          String(v.bg) === "white"
+            ? packColor(255, 255, 255, 255)
+            : String(v.bg) === "black"
+              ? packColor(0, 0, 0, 255)
+              : 0;
+        this.swapEngine(createEngine(this.ex, w, h, bg));
+      },
+    });
+  }
+
+  private swapEngine(ne: Engine | null): void {
+    if (!ne) return;
+    this.engine.destroy();
+    this.engine = ne;
+    const { w, h } = ne.docSize();
+    this.docW = w;
+    this.docH = h;
+    this.viewport.setDocSize(w, h);
+    this.overlay.clearSelection();
+    this.state.activeLayer = 0;
+    this.state.projectPath = null;
+    this.viewport.fit();
+    this.refresh();
+    this.statusSize.textContent = `${w} × ${h}`;
+  }
+
+  private async pickOpenImage(): Promise<Uint8Array | null> {
+    if (isTauri()) {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const path = await open({
+        title: t("file.open"),
+        filters: [{ name: t("dialog.imageFilter"), extensions: ["png", "jpg", "jpeg", "bmp", "webp"] }],
+      });
+      if (!path || Array.isArray(path)) return null;
+      const { invoke } = await import("@tauri-apps/api/core");
+      const b64 = (await invoke("read_file_bytes", { path })) as string;
+      return b64ToBytes(b64);
+    }
+    return new Promise((resolve) => {
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.accept = "image/*";
+      inp.onchange = async () => {
+        const f = inp.files?.[0];
+        resolve(f ? new Uint8Array(await f.arrayBuffer()) : null);
+      };
+      inp.click();
+    });
+  }
+
+  private async pickOpenProject(): Promise<Uint8Array | null> {
+    if (isTauri()) {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const path = await open({
+        title: t("file.openProject"),
+        filters: [{ name: t("dialog.projectFilter"), extensions: ["mya"] }],
+      });
+      if (!path || Array.isArray(path)) return null;
+      const { invoke } = await import("@tauri-apps/api/core");
+      const b64 = (await invoke("read_file_bytes", { path })) as string;
+      const bytes = b64ToBytes(b64);
+      this.state.projectPath = path;
+      return bytes;
+    }
+    return new Promise((resolve) => {
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.accept = ".mya";
+      inp.onchange = async () => {
+        const f = inp.files?.[0];
+        resolve(f ? new Uint8Array(await f.arrayBuffer()) : null);
+      };
+      inp.click();
+    });
+  }
+
+  private async pickSave(ext: "mya" | "png" | "jpg", defaultName: string): Promise<string | null> {
+    if (isTauri()) {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const path = await save({
+        defaultPath: defaultName,
+        filters: [
+          ext === "mya"
+            ? { name: t("dialog.projectFilter"), extensions: ["mya"] }
+            : ext === "png"
+              ? { name: "PNG", extensions: ["png"] }
+              : { name: "JPEG", extensions: ["jpg", "jpeg"] },
+        ],
+      });
+      return path ?? null;
+    }
+    return "browser:" + defaultName;
+  }
+
+  private async writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+    if (isTauri()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("write_file_bytes", { path, dataBase64: bytesToB64(bytes) });
+    } else {
+      const blob = new Blob([bytes.buffer as ArrayBuffer]);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = path.replace(/^browser:/, "");
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+  }
+
+  async openImageAction(): Promise<void> {
+    try {
+      const bytes = await this.pickOpenImage();
+      if (!bytes) return;
+      const ne = createEngineFromImage(this.ex, bytes);
+      if (!ne) {
+        this.toast(t("msg.unsupported"));
+        return;
+      }
+      this.swapEngine(ne);
+      this.toast(t("msg.opened", { path: "image" }));
+    } catch (err) {
+      this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  async openProjectAction(): Promise<void> {
+    try {
+      const bytes = await this.pickOpenProject();
+      if (!bytes) return;
+      if (!this.engine.loadProject(bytes)) {
+        this.toast(t("msg.failed", { err: "MYA" }));
+        return;
+      }
+      const { w, h } = this.engine.docSize();
+      this.docW = w;
+      this.docH = h;
+      this.viewport.setDocSize(w, h);
+      this.overlay.clearSelection();
+      this.state.activeLayer = 0;
+      this.viewport.fit();
+      this.refresh();
+      this.statusSize.textContent = `${w} × ${h}`;
+      this.toast(t("msg.opened", { path: this.state.projectPath ?? "" }));
+    } catch (err) {
+      this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  async saveProjectAction(as: boolean): Promise<void> {
+    try {
+      const bytes = this.engine.projectBytes();
+      let path = as ? null : this.state.projectPath;
+      if (!path) {
+        path = await this.pickSave("mya", "MENGAYING-工程.mya");
+        if (!path) return;
+      }
+      await this.writeBytes(path, bytes);
+      if (!path.startsWith("browser:")) this.state.projectPath = path;
+      this.toast(t("msg.saved", { path }));
+    } catch (err) {
+      this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  async exportAction(kind: "png" | "jpg"): Promise<void> {
+    try {
+      const bytes =
+        kind === "png" ? this.engine.encodePng(MERGED) : this.engine.encodeJpeg(MERGED, 92);
+      if (!bytes.length) {
+        this.toast(t("msg.failed", { err: "encode" }));
+        return;
+      }
+      const path = await this.pickSave(kind, kind === "png" ? "MENGAYING.png" : "MENGAYING.jpg");
+      if (!path) return;
+      await this.writeBytes(path, bytes);
+      this.toast(t("msg.exportOk", { path }));
+    } catch (err) {
+      this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  async importImageAction(): Promise<void> {
+    try {
+      const bytes = await this.pickOpenImage();
+      if (!bytes) return;
+      const tmp = createEngineFromImage(this.ex, bytes);
+      if (!tmp) {
+        this.toast(t("msg.unsupported"));
+        return;
+      }
+      const { w, h } = tmp.docSize();
+      const src = tmp.getLayerRgba(0);
+      tmp.destroy();
+      const buf = this.makeDocBuffer(0, 0, src, w, h);
+      this.commit(t("file.import"), () => {
+        const idx = this.engine.addLayer(t("file.import"));
+        this.engine.setLayerRgba(idx, buf);
+        this.state.activeLayer = idx;
+      });
+    } catch (err) {
+      this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  toast(msg: string): void {
+    const d = document.createElement("div");
+    d.className = "toast";
+    d.textContent = msg;
+    document.body.appendChild(d);
+    setTimeout(() => d.remove(), 2800);
+  }
+
+  // ================= 输入 =================
+
+  private posFromEvent(e: PointerEvent | WheelEvent): { doc: Vec2; screen: Vec2 } {
+    const r = this.overlayCanvas.getBoundingClientRect();
+    const sx = e.clientX - r.left;
+    const sy = e.clientY - r.top;
+    return { screen: { x: sx, y: sy }, doc: this.viewport.screenToDoc(sx, sy) };
+  }
+
+  private bindInput(): void {
+    this.overlayCanvas.addEventListener("pointerdown", (e) => {
+      this.overlayCanvas.setPointerCapture(e.pointerId);
+      const p = this.posFromEvent(e);
+      this.lastMouseDoc = p.doc;
+      if (e.button === 1) {
+        this.panState = { last: p.screen };
+        e.preventDefault();
+        return;
+      }
+      this.activeTool.onPointerDown(e, p.doc, p.screen);
+    });
+    this.overlayCanvas.addEventListener("pointermove", (e) => {
+      const p = this.posFromEvent(e);
+      this.lastMouseDoc = p.doc;
+      if (this.panState) {
+        this.viewport.panBy(p.screen.x - this.panState.last.x, p.screen.y - this.panState.last.y);
+        this.viewport.clampPan();
+        this.panState.last = p.screen;
+        return;
+      }
+      this.activeTool.onPointerMove(e, p.doc, p.screen);
+    });
+    const endPointer = (e: PointerEvent) => {
+      if (this.panState) {
+        this.panState = null;
+        return;
+      }
+      const p = this.posFromEvent(e);
+      this.activeTool.onPointerUp(e, p.doc, p.screen);
+    };
+    this.overlayCanvas.addEventListener("pointerup", endPointer);
+    this.overlayCanvas.addEventListener("pointercancel", endPointer);
+    this.overlayCanvas.addEventListener("dblclick", (e) => {
+      const p = this.posFromEvent(e as unknown as PointerEvent);
+      this.activeTool.onDblClick(e, p.doc, p.screen);
+    });
+    this.overlayCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    this.overlayCanvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const p = this.posFromEvent(e);
+      if (e.ctrlKey) {
+        this.viewport.zoomAt(p.screen.x, p.screen.y, e.deltaY < 0 ? 1.1 : 0.9);
+      } else if (e.shiftKey) {
+        this.viewport.panBy(-e.deltaY, 0);
+      } else {
+        this.viewport.panBy(-e.deltaX, -e.deltaY);
+      }
+      this.viewport.clampPan();
+    }, { passive: false });
+
+    window.addEventListener("keydown", (e) => {
+      const el = e.target as HTMLElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+        return;
+      }
+      if (this.activeTool.onKeyDown(e)) return;
+      const k = e.key.toLowerCase();
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (ctrl && k === "z" && !e.shiftKey) {
+        e.preventDefault();
+        this.undo();
+        return;
+      }
+      if (ctrl && (k === "y" || (k === "z" && e.shiftKey))) {
+        e.preventDefault();
+        this.redo();
+        return;
+      }
+      if (ctrl && k === "a") {
+        e.preventDefault();
+        this.selectAll();
+        return;
+      }
+      if (ctrl && k === "d") {
+        e.preventDefault();
+        this.selectNone();
+        return;
+      }
+      if (ctrl && e.shiftKey && k === "i") {
+        e.preventDefault();
+        this.selectInvert();
+        return;
+      }
+      if (ctrl && k === "n") {
+        e.preventDefault();
+        this.newDocumentDialog();
+        return;
+      }
+      if (ctrl && k === "o") {
+        e.preventDefault();
+        void this.openImageAction();
+        return;
+      }
+      if (ctrl && k === "s") {
+        e.preventDefault();
+        void this.saveProjectAction(e.shiftKey);
+        return;
+      }
+      if (ctrl && k === "e") {
+        e.preventDefault();
+        void this.exportAction("png");
+        return;
+      }
+      if (ctrl && k === "0") {
+        e.preventDefault();
+        this.viewport.fit();
+        return;
+      }
+      if (ctrl && k === "1") {
+        e.preventDefault();
+        this.zoomActual();
+        return;
+      }
+      if (k === "delete" || k === "backspace") {
+        this.clearSelectionContent();
+        return;
+      }
+      if (k === "+" || k === "=") {
+        this.zoomCenter(1.25);
+        return;
+      }
+      if (k === "-") {
+        this.zoomCenter(0.8);
+        return;
+      }
+      if (k === "[") {
+        this.state.brushSize = Math.max(1, this.state.brushSize - 2);
+        this.refreshBrushUI();
+        return;
+      }
+      if (k === "]") {
+        this.state.brushSize = Math.min(500, this.state.brushSize + 2);
+        this.refreshBrushUI();
+        return;
+      }
+      const toolId = SHORTCUT_TOOLS[k];
+      if (toolId && !ctrl && !e.altKey) {
+        this.setTool(toolId);
+      }
+    });
+  }
+}

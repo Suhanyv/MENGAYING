@@ -1,0 +1,7 @@
+# Project cargo config — WASM engine build flags
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128,+bulk-memory", "-C", "panic=abort"]
+
+[profile.release.package.mengaying-engine]
+opt-level = 3
+codegen-units = 1

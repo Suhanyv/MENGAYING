@@ -1,0 +1,447 @@
+// 右侧面板：图层 / 画笔设置 / 颜色 / 历史记录
+
+import type { App } from "../app";
+import { t } from "../i18n";
+import { hexToRgb, rgbToHex } from "../engine/bridge";
+
+function h(tag: string, cls: string, text?: string): HTMLElement {
+  const el = document.createElement(tag);
+  el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function drawThumb(cv: HTMLCanvasElement, th: { w: number; h: number; data: Uint8Array }): void {
+  const ctx = cv.getContext("2d")!;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!th.data.length || !th.w || !th.h) return;
+  // 棋盘格背景
+  const cell = 8;
+  for (let y = 0; y < cv.height; y += cell) {
+    for (let x = 0; x < cv.width; x += cell) {
+      ctx.fillStyle = ((x + y) / cell) % 2 === 0 ? "#33343b" : "#2b2c32";
+      ctx.fillRect(x, y, cell, cell);
+    }
+  }
+  const scale = Math.min(cv.width / th.w, cv.height / th.h);
+  const w = Math.max(1, th.w * scale);
+  const h = Math.max(1, th.h * scale);
+  const off = document.createElement("canvas");
+  off.width = th.w;
+  off.height = th.h;
+  off.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(th.data), th.w, th.h), 0, 0);
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(off, (cv.width - w) / 2, (cv.height - h) / 2, w, h);
+}
+
+// ================= 图层面板 =================
+
+export class LayersPanel {
+  private list!: HTMLDivElement;
+
+  constructor(private rootEl: HTMLElement, private app: App) {
+    this.build();
+  }
+
+  private build(): void {
+    this.rootEl.innerHTML = "";
+    this.rootEl.className = "panel";
+    const head = h("div", "panel-head", t("panel.layers"));
+    const btnRow = h("div", "panel-btns");
+    const mkBtn = (key: string, glyph: string, fn: () => void) => {
+      const b = h("button", "icon-btn", glyph);
+      b.title = t(key);
+      b.addEventListener("click", fn);
+      btnRow.appendChild(b);
+      return b;
+    };
+    mkBtn("layers.add", "＋", () => this.app.addLayerAction());
+    mkBtn("layers.duplicate", "⧉", () => this.app.duplicateLayerAction());
+    mkBtn("layers.delete", "🗑", () => this.app.deleteLayerAction());
+    mkBtn("layers.up", "↑", () => this.app.moveLayerAction(1));
+    mkBtn("layers.down", "↓", () => this.app.moveLayerAction(-1));
+    mkBtn("layers.mergeDown", "⇣", () => this.app.mergeDownAction());
+    mkBtn("layers.flatten", "▤", () => this.app.flattenAction());
+    this.list = h("div", "layers-list") as HTMLDivElement;
+    this.rootEl.append(head, btnRow, this.list);
+  }
+
+  render(): void {
+    const eng = this.app.engine;
+    const n = eng.layerCount();
+    const active = this.app.state.activeLayer;
+    this.list.innerHTML = "";
+    for (let i = n - 1; i >= 0; i--) {
+      const row = h("div", "layer-row" + (i === active ? " active" : ""));
+
+      const eye = h("button", "layer-eye", eng.layerVisible(i) ? "👁" : "–");
+      eye.title = t("layers.opacity");
+      eye.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.app.commit(t("layers.add"), () => eng.setLayerVisible(i, !eng.layerVisible(i)));
+      });
+
+      const cv = document.createElement("canvas");
+      cv.className = "layer-thumb";
+      cv.width = 44;
+      cv.height = 34;
+      drawThumb(cv, eng.layerThumbnail(i, 88));
+
+      const meta = h("div", "layer-meta");
+      const name = h("span", "layer-name", eng.layerName(i) || `#${i}`);
+      name.title = t("layers.add");
+      name.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        this.startRename(row, name, i);
+      });
+      const controls = h("div", "layer-controls");
+      const op = document.createElement("input");
+      op.type = "range";
+      op.min = "0";
+      op.max = "100";
+      op.value = String(Math.round(eng.layerOpacity(i) * 100));
+      op.title = t("layers.opacity");
+      op.addEventListener("pointerdown", () => eng.historyBegin());
+      op.addEventListener("input", () => {
+        eng.setLayerOpacity(i, Number(op.value) / 100);
+        this.app.requestRender();
+      });
+      op.addEventListener("change", () => {
+        eng.historyCommit(t("layers.opacity"));
+        this.app.refresh();
+      });
+      const blend = document.createElement("select");
+      blend.className = "blend-select";
+      for (let b = 0; b < 13; b++) {
+        const opt = document.createElement("option");
+        opt.value = String(b);
+        opt.textContent = t(`blend.${b}`);
+        blend.appendChild(opt);
+      }
+      blend.value = String(eng.layerBlend(i));
+      blend.addEventListener("pointerdown", () => eng.historyBegin());
+      blend.addEventListener("change", () => {
+        eng.setLayerBlend(i, Number(blend.value));
+        eng.historyCommit(t("layers.blend"));
+        this.app.refresh();
+      });
+      controls.append(op, blend);
+      meta.append(name, controls);
+      row.append(eye, cv, meta);
+      row.addEventListener("click", () => {
+        this.app.state.activeLayer = i;
+        this.app.refreshLayers();
+      });
+      this.list.appendChild(row);
+    }
+  }
+
+  private startRename(row: HTMLElement, nameEl: HTMLElement, idx: number): void {
+    const input = document.createElement("input");
+    input.className = "layer-name-input";
+    input.value = this.app.engine.layerName(idx);
+    nameEl.replaceWith(input);
+    input.focus();
+    input.select();
+    const done = (commit: boolean) => {
+      const val = input.value.trim();
+      if (commit && val) {
+        this.app.engine.setLayerName(idx, val);
+        this.app.refreshLayers();
+      } else {
+        this.app.refreshLayers();
+      }
+      void row;
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") done(true);
+      if (e.key === "Escape") done(false);
+    });
+    input.addEventListener("blur", () => done(true));
+  }
+}
+
+// ================= 画笔设置面板 =================
+
+export class BrushPanel {
+  private size!: HTMLInputElement;
+  private hardness!: HTMLInputElement;
+  private opacity!: HTMLInputElement;
+  private sizeVal!: HTMLElement;
+  private hardnessVal!: HTMLElement;
+  private opacityVal!: HTMLElement;
+  private swatch!: HTMLElement;
+
+  constructor(private rootEl: HTMLElement, private app: App) {
+    this.build();
+    this.render();
+  }
+
+  private build(): void {
+    this.rootEl.innerHTML = "";
+    this.rootEl.className = "panel";
+    this.rootEl.appendChild(h("div", "panel-head", t("panel.brush")));
+
+    const mk = (labelKey: string, min: string, max: string, step: string, val: number): [HTMLInputElement, HTMLElement] => {
+      const row = h("div", "brush-row");
+      const lab = h("span", "brush-label", t(labelKey));
+      const input = document.createElement("input");
+      input.type = "range";
+      input.min = min;
+      input.max = max;
+      input.step = step;
+      input.value = String(val);
+      const v = h("span", "brush-value", String(val));
+      row.append(lab, v, input);
+      this.rootEl.appendChild(row);
+      return [input, v];
+    };
+
+    const s = this.app.state;
+    [this.size, this.sizeVal] = mk("brush.size", "1", "500", "1", s.brushSize);
+    [this.hardness, this.hardnessVal] = mk("brush.hardness", "0", "100", "1", Math.round(s.brushHardness * 100));
+    [this.opacity, this.opacityVal] = mk("brush.opacity", "0", "100", "1", Math.round(s.brushOpacity * 100));
+
+    this.size.addEventListener("input", () => {
+      s.brushSize = Number(this.size.value);
+      this.sizeVal.textContent = this.size.value;
+    });
+    this.hardness.addEventListener("input", () => {
+      s.brushHardness = Number(this.hardness.value) / 100;
+      this.hardnessVal.textContent = this.hardness.value + "%";
+    });
+    this.opacity.addEventListener("input", () => {
+      s.brushOpacity = Number(this.opacity.value) / 100;
+      this.opacityVal.textContent = this.opacity.value + "%";
+    });
+
+    const row = h("div", "brush-row");
+    row.append(h("span", "brush-label", t("brush.color")));
+    this.swatch = h("span", "color-swatch");
+    row.appendChild(this.swatch);
+    this.rootEl.appendChild(row);
+  }
+
+  render(): void {
+    const s = this.app.state;
+    this.size.value = String(s.brushSize);
+    this.sizeVal.textContent = String(Math.round(s.brushSize));
+    this.hardness.value = String(Math.round(s.brushHardness * 100));
+    this.hardnessVal.textContent = Math.round(s.brushHardness * 100) + "%";
+    this.opacity.value = String(Math.round(s.brushOpacity * 100));
+    this.opacityVal.textContent = Math.round(s.brushOpacity * 100) + "%";
+    this.swatch.style.background = s.fg;
+  }
+}
+
+// ================= 颜色面板 =================
+
+function hexToHsv(hex: string): { h: number; s: number; v: number } {
+  const [r, g, b] = hexToRgb(hex).map((v) => v / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d > 0) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  return { h, s: max === 0 ? 0 : d / max, v: max };
+}
+
+function hsvToHex(h: number, s: number, v: number): string {
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let [r, g, b] = [0, 0, 0];
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return rgbToHex(Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255));
+}
+
+export class ColorPanel {
+  private fgEl!: HTMLElement;
+  private bgEl!: HTMLElement;
+  private hue!: HTMLInputElement;
+  private hexInput!: HTMLInputElement;
+  private svCanvas!: HTMLCanvasElement;
+
+  constructor(private rootEl: HTMLElement, private app: App) {
+    this.build();
+    this.render();
+  }
+
+  private build(): void {
+    this.rootEl.innerHTML = "";
+    this.rootEl.className = "panel";
+    this.rootEl.appendChild(h("div", "panel-head", t("panel.color")));
+
+    const swatches = h("div", "swatches");
+    this.bgEl = h("div", "swatch bg");
+    this.fgEl = h("div", "swatch fg");
+    this.bgEl.title = t("color.bg");
+    this.fgEl.title = t("color.fg");
+    this.fgEl.addEventListener("click", () => this.pick("fg"));
+    this.bgEl.addEventListener("click", () => this.pick("bg"));
+    const swap = h("button", "icon-btn", "⇄");
+    swap.title = t("color.swap");
+    swap.addEventListener("click", () => {
+      const s = this.app.state;
+      [s.fg, s.bg] = [s.bg, s.fg];
+      this.render();
+    });
+    swatches.append(this.bgEl, this.fgEl, swap);
+    this.rootEl.appendChild(swatches);
+
+    this.svCanvas = document.createElement("canvas");
+    this.svCanvas.className = "sv-canvas";
+    this.svCanvas.width = 200;
+    this.svCanvas.height = 120;
+    this.rootEl.appendChild(this.svCanvas);
+
+    this.hue = document.createElement("input");
+    this.hue.type = "range";
+    this.hue.min = "0";
+    this.hue.max = "360";
+    this.hue.className = "hue-slider";
+    this.rootEl.appendChild(this.hue);
+
+    const hexRow = h("div", "hex-row");
+    hexRow.append(h("span", "brush-label", "HEX"));
+    this.hexInput = document.createElement("input");
+    this.hexInput.type = "text";
+    this.hexInput.className = "hex-input";
+    hexRow.appendChild(this.hexInput);
+    this.rootEl.appendChild(hexRow);
+
+    const dragging = { active: false };
+    const setFromSV = (e: PointerEvent) => {
+      const r = this.svCanvas.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width;
+      const y = (e.clientY - r.top) / r.height;
+      const s = Math.min(1, Math.max(0, x));
+      const v = 1 - Math.min(1, Math.max(0, y));
+      const { h } = hexToHsv(this.app.state.fg);
+      this.app.state.fg = hsvToHex(h, s, v);
+      this.render();
+    };
+    this.svCanvas.addEventListener("pointerdown", (e) => {
+      dragging.active = true;
+      this.svCanvas.setPointerCapture(e.pointerId);
+      setFromSV(e);
+    });
+    this.svCanvas.addEventListener("pointermove", (e) => {
+      if (dragging.active) setFromSV(e);
+    });
+    this.svCanvas.addEventListener("pointerup", () => (dragging.active = false));
+
+    this.hue.addEventListener("input", () => {
+      const { s, v } = hexToHsv(this.app.state.fg);
+      this.app.state.fg = hsvToHex(Number(this.hue.value), s, v);
+      this.render();
+    });
+
+    this.hexInput.addEventListener("input", () => {
+      const m = /^#?[0-9a-fA-F]{6}$/.exec(this.hexInput.value.trim());
+      if (m) {
+        this.app.state.fg = "#" + m[0].replace(/^#/, "").toLowerCase();
+        this.render();
+      }
+    });
+  }
+
+  private pick(which: "fg" | "bg"): void {
+    // 当前选中色通过输入框修改前景色；MVP 中前景为编辑色
+    void which;
+  }
+
+  render(): void {
+    const s = this.app.state;
+    this.fgEl.style.background = s.fg;
+    this.bgEl.style.background = s.bg;
+    const { h, s: sv, v } = hexToHsv(s.fg);
+    this.hue.value = String(Math.round(h));
+    this.hexInput.value = s.fg.replace(/^#/, "").toUpperCase();
+    const ctx = this.svCanvas.getContext("2d")!;
+    ctx.fillStyle = `hsl(${Math.round(h)}, 100%, 50%)`;
+    ctx.fillRect(0, 0, this.svCanvas.width, this.svCanvas.height);
+    const wg = ctx.createLinearGradient(0, 0, this.svCanvas.width, 0);
+    wg.addColorStop(0, "#ffffff");
+    wg.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = wg;
+    ctx.fillRect(0, 0, this.svCanvas.width, this.svCanvas.height);
+    const bg = ctx.createLinearGradient(0, 0, 0, this.svCanvas.height);
+    bg.addColorStop(0, "rgba(0,0,0,0)");
+    bg.addColorStop(1, "#000000");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, this.svCanvas.width, this.svCanvas.height);
+    // 标记
+    ctx.beginPath();
+    ctx.arc(sv * this.svCanvas.width, (1 - v) * this.svCanvas.height, 4, 0, Math.PI * 2);
+    ctx.strokeStyle = v > 0.6 ? "#111" : "#fff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    this.app.refreshBrushUI();
+  }
+}
+
+// ================= 历史面板 =================
+
+export class HistoryPanel {
+  private undoBtn!: HTMLButtonElement;
+  private redoBtn!: HTMLButtonElement;
+  private list!: HTMLDivElement;
+
+  constructor(private rootEl: HTMLElement, private app: App) {
+    this.build();
+    this.render();
+  }
+
+  private build(): void {
+    this.rootEl.innerHTML = "";
+    this.rootEl.className = "panel";
+    this.rootEl.appendChild(h("div", "panel-head", t("panel.history")));
+    const btns = h("div", "panel-btns");
+    this.undoBtn = h("button", "icon-btn", "↶") as HTMLButtonElement;
+    this.undoBtn.title = t("hist.undo");
+    this.undoBtn.addEventListener("click", () => {
+      if (this.app.engine.historyUndo()) this.app.refresh();
+    });
+    this.redoBtn = h("button", "icon-btn", "↷") as HTMLButtonElement;
+    this.redoBtn.title = t("hist.redo");
+    this.redoBtn.addEventListener("click", () => {
+      if (this.app.engine.historyRedo()) this.app.refresh();
+    });
+    btns.append(this.undoBtn, this.redoBtn);
+    this.list = h("div", "history-list") as HTMLDivElement;
+    this.rootEl.append(btns, this.list);
+  }
+
+  render(): void {
+    const eng = this.app.engine;
+    this.undoBtn.disabled = !eng.historyCanUndo();
+    this.redoBtn.disabled = !eng.historyCanRedo();
+    const depth = eng.historyUndoDepth();
+    this.list.innerHTML = "";
+    if (depth === 0) {
+      this.list.appendChild(h("div", "history-empty", t("hist.empty")));
+      return;
+    }
+    for (let j = 0; j < depth; j++) {
+      const item = h("button", "history-item", eng.historyUndoLabel(depth - 1 - j) || `#${depth - j}`);
+      const target = depth - j;
+      item.addEventListener("click", () => {
+        eng.historyGoto(target);
+        this.app.refresh();
+      });
+      this.list.appendChild(item);
+    }
+  }
+}

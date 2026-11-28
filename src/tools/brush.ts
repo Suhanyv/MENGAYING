@@ -1,0 +1,82 @@
+// 画笔 / 橡皮擦工具
+
+import { Tool, pressureOf, type AppLike } from "./tool";
+import type { Vec2 } from "../core/viewport";
+
+export class BrushTool extends Tool {
+  readonly id: string = "brush";
+  cursor = "none";
+  protected drawing = false;
+  protected pts: { x: number; y: number; pressure: number }[] = [];
+  protected lastDoc: Vec2 = { x: -1e9, y: -1e9 };
+  protected lastScreen: Vec2 = { x: -1e9, y: -1e9 };
+
+  onPointerDown(e: PointerEvent, doc: Vec2, screen: Vec2): void {
+    if (e.button !== 0 && e.button !== 1) return;
+    this.drawing = true;
+    this.pts = [{ x: doc.x, y: doc.y, pressure: pressureOf(e) }];
+    this.lastDoc = doc;
+    this.lastScreen = screen;
+    this.app.beginStroke();
+  }
+
+  onPointerMove(e: PointerEvent, doc: Vec2, screen: Vec2): void {
+    this.lastDoc = doc;
+    this.lastScreen = screen;
+    if (!this.drawing) return;
+    const prev = this.pts[this.pts.length - 1];
+    const dx = doc.x - prev.x;
+    const dy = doc.y - prev.y;
+    if (dx * dx + dy * dy < 0.0001) {
+      prev.pressure = Math.max(prev.pressure, pressureOf(e));
+      return;
+    }
+    this.pts.push({ x: doc.x, y: doc.y, pressure: pressureOf(e) });
+    if (this.pts.length > 100000) this.pts.splice(0, 50000);
+  }
+
+  onPointerUp(_e: PointerEvent, _doc: Vec2, _screen: Vec2): void {
+    if (!this.drawing) return;
+    this.drawing = false;
+    this.app.commitStroke(this.pts);
+    this.pts = [];
+  }
+
+  onKeyDown(e: KeyboardEvent): boolean {
+    if (e.key === "Escape" && this.drawing) {
+      this.drawing = false;
+      this.app.commitStroke([]);
+      this.pts = [];
+      return true;
+    }
+    return false;
+  }
+
+  drawPreview(g: CanvasRenderingContext2D): void {
+    if (this.lastScreen.x < -1e8) return;
+    const p = this.app.brushParams();
+    const r = Math.max(0.5, (p.size / 2) * this.app.viewport.scale);
+    g.beginPath();
+    g.arc(this.lastScreen.x, this.lastScreen.y, r, 0, Math.PI * 2);
+    g.strokeStyle = "rgba(255,255,255,0.9)";
+    g.lineWidth = 1;
+    g.setLineDash([]);
+    g.stroke();
+    g.beginPath();
+    g.arc(this.lastScreen.x, this.lastScreen.y, Math.max(0.25, r - 1), 0, Math.PI * 2);
+    g.strokeStyle = "rgba(0,0,0,0.7)";
+    g.stroke();
+    // 硬度内圈
+    const hr = r * p.hardness;
+    if (hr > 1) {
+      g.beginPath();
+      g.arc(this.lastScreen.x, this.lastScreen.y, hr, 0, Math.PI * 2);
+      g.strokeStyle = "rgba(255,255,255,0.35)";
+      g.stroke();
+    }
+  }
+}
+
+export class EraserTool extends BrushTool {
+  readonly id = "eraser";
+}

@@ -1,0 +1,1085 @@
+//! WASM / 原生 ABI 导出层
+//!
+//! 约定：
+//! - 引擎句柄为 u32（0 = 无效）
+//! - 所有指针/长度均为 u32
+//! - 可变长度返回：`out` 参数指向 16 字节槽位 [len: u32][ptr: u32][w: u32][h: u32]，
+//!   槽位由前端用 mya_alloc 分配；返回的 ptr 指向引擎内部可复用缓冲，
+//!   前端必须在下一次引擎调用前消费完毕（不调用 mya_free）。
+//! - 输入缓冲（文件字节/笔迹点/字符串）由前端用 mya_alloc 分配，用毕 mya_free。
+//! - 字符串一律 UTF-8。
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::brush::{self, BrushParams, BrushPoint};
+use crate::codec;
+use crate::document::{text_meta_json, Document};
+use crate::filters;
+use crate::layer::TextMeta;
+use crate::raster::Raster;
+use crate::selection::{self, SelMode};
+use crate::types::{BlendMode, Rgba};
+use crate::Engine;
+
+// ================= 引擎注册表 =================
+
+static ENGINES: Mutex<Option<HashMap<u32, Engine>>> = Mutex::new(None);
+static NEXT_ID: Mutex<u32> = Mutex::new(1);
+
+fn with_engine<R>(e: u32, f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
+    let mut g = ENGINES.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    map.get_mut(&e).map(f)
+}
+
+// ================= 前端分配内存（输入缓冲/输出槽位） =================
+
+const ARENA_SIZE: usize = 256 * 1024 * 1024;
+
+struct Arena {
+    mem: Box<[u8]>,
+    bump: usize,
+    free: Vec<(usize, usize)>,
+}
+
+static ARENA: Mutex<Option<Arena>> = Mutex::new(None);
+
+fn with_arena<R>(f: impl FnOnce(&mut Arena) -> R) -> R {
+    let mut g = ARENA.lock().unwrap();
+    let a = g.get_or_insert_with(|| Arena {
+        mem: vec![0u8; ARENA_SIZE].into_boxed_slice(),
+        bump: 0,
+        free: Vec::new(),
+    });
+    f(a)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_alloc(size: u32) -> u32 {
+    with_arena(|a| {
+        let size = (size as usize).max(1);
+        if let Some((i, (ptr, blk))) = a
+            .free
+            .iter()
+            .enumerate()
+            .find(|(_, (_, s))| *s >= size)
+            .map(|(i, b)| (i, *b))
+        {
+            a.free.remove(i);
+            if blk > size + 8 {
+                a.free.push((ptr + size, blk - size));
+            }
+            ptr as u32
+        } else {
+            let ptr = a.bump;
+            if ptr + size > a.mem.len() {
+                return 0;
+            }
+            a.bump += size;
+            ptr as u32
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mya_free(ptr: u32, size: u32) {
+    if ptr == 0 {
+        return;
+    }
+    with_arena(|a| a.free.push((ptr as usize, (size as usize).max(1))));
+}
+
+// ================= 不安全读写辅助 =================
+
+#[inline]
+unsafe fn slice_at<'a>(ptr: u32, len: u32) -> &'a [u8] {
+    std::slice::from_raw_parts(ptr as *const u8, len as usize)
+}
+
+#[inline]
+unsafe fn f32_at<'a>(ptr: u32, len: u32) -> &'a [f32] {
+    std::slice::from_raw_parts(ptr as *const f32, len as usize)
+}
+
+#[inline]
+unsafe fn write_u32(ptr: u32, v: u32) {
+    (ptr as *mut u32).write_unaligned(v);
+}
+
+/// 输出槽位写入 [len][ptr]
+unsafe fn write_out(out: u32, len: usize, ptr: u32) {
+    write_u32(out, len as u32);
+    write_u32(out + 4, ptr);
+}
+
+/// 输出槽位写入 [w][h][len][ptr]
+unsafe fn write_out_wh(out: u32, w: u32, h: u32, len: usize, ptr: u32) {
+    write_u32(out, w);
+    write_u32(out + 4, h);
+    write_u32(out + 8, len as u32);
+    write_u32(out + 12, ptr);
+}
+
+fn read_str(ptr: u32, len: u32) -> String {
+    if ptr == 0 || len == 0 {
+        return String::new();
+    }
+    let bytes = unsafe { slice_at(ptr, len) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 把外来像素贴到目标位图 (0,0) 处（超出部分裁剪）
+fn blit_into(dst: &mut Raster, w: u32, h: u32, px: &[u8]) {
+    let cw = w.min(dst.w);
+    let ch = h.min(dst.h);
+    for y in 0..ch {
+        for x in 0..cw {
+            let si = ((y * w + x) * 4) as usize;
+            let di = dst.idx(x, y);
+            dst.px[di..di + 4].copy_from_slice(&px[si..si + 4]);
+        }
+    }
+}
+
+// ================= 基础 =================
+
+#[no_mangle]
+pub extern "C" fn mya_version() -> u32 {
+    0x0001_0000
+}
+
+#[no_mangle]
+pub extern "C" fn mya_create(w: u32, h: u32, background: u32) -> u32 {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return 0;
+    }
+    let mut g = ENGINES.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    let id = {
+        let mut n = NEXT_ID.lock().unwrap();
+        let id = *n;
+        *n = n.wrapping_add(1).max(1);
+        id
+    };
+    map.insert(id, Engine::new(w, h, Rgba::from_u32(background)));
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn mya_create_from_image(ptr: u32, len: u32) -> u32 {
+    if ptr == 0 || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { slice_at(ptr, len) };
+    let Some((w, h, px)) = codec::decode_image(bytes) else {
+        return 0;
+    };
+    let id = mya_create(w, h, 0);
+    if id == 0 {
+        return 0;
+    }
+    let _ = with_engine(id, |eng| {
+        if let Some(l) = eng.doc.layers.first_mut() {
+            if let Some(r) = Raster::from_px(w, h, px) {
+                l.raster = r;
+            }
+        }
+    });
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn mya_destroy(e: u32) {
+    let mut g = ENGINES.lock().unwrap();
+    if let Some(map) = g.as_mut() {
+        map.remove(&e);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_doc_size(e: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| (eng.doc.w, eng.doc.h)) {
+        Some((w, h)) => {
+            unsafe {
+                write_u32(out, w);
+                write_u32(out + 4, h);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+// ================= 图层 =================
+
+#[no_mangle]
+pub extern "C" fn mya_layer_count(e: u32) -> u32 {
+    with_engine(e, |eng| eng.doc.layers.len() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_add_layer(e: u32, name_ptr: u32, name_len: u32) -> u32 {
+    with_engine(e, |eng| {
+        let name = read_str(name_ptr, name_len);
+        let name = if name.is_empty() {
+            format!("图层 {}", eng.doc.layers.len() + 1)
+        } else {
+            name
+        };
+        eng.doc.add_raster_layer(name) as u32
+    })
+    .unwrap_or(u32::MAX)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn mya_add_text_layer(
+    e: u32,
+    name_ptr: u32,
+    name_len: u32,
+    text_ptr: u32,
+    text_len: u32,
+    family_ptr: u32,
+    family_len: u32,
+    font_size: f32,
+    color: u32,
+    x: f32,
+    y: f32,
+    px_ptr: u32,
+    px_len: u32,
+    w: u32,
+    h: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let meta = TextMeta {
+            text: read_str(text_ptr, text_len),
+            font_family: read_str(family_ptr, family_len),
+            font_size,
+            color: Rgba::from_u32(color),
+            x,
+            y,
+        };
+        let name = read_str(name_ptr, name_len);
+        let name = if name.is_empty() {
+            let mut t = meta.text.clone();
+            if t.is_empty() {
+                t = String::from("文本");
+            }
+            t
+        } else {
+            name
+        };
+        let raster = if px_ptr != 0 && px_len > 0 {
+            let bytes = unsafe { slice_at(px_ptr, px_len) };
+            Raster::from_px(w, h, bytes.to_vec()).unwrap_or_else(|| Raster::new(w, h))
+        } else {
+            Raster::new(w, h)
+        };
+        eng.doc.add_text_layer(name, meta, raster) as u32
+    })
+    .unwrap_or(u32::MAX)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn mya_update_text_layer(
+    e: u32,
+    idx: u32,
+    text_ptr: u32,
+    text_len: u32,
+    family_ptr: u32,
+    family_len: u32,
+    font_size: f32,
+    color: u32,
+    x: f32,
+    y: f32,
+    px_ptr: u32,
+    px_len: u32,
+    w: u32,
+    h: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let meta = TextMeta {
+            text: read_str(text_ptr, text_len),
+            font_family: read_str(family_ptr, family_len),
+            font_size,
+            color: Rgba::from_u32(color),
+            x,
+            y,
+        };
+        let raster = if px_ptr != 0 && px_len > 0 {
+            let bytes = unsafe { slice_at(px_ptr, px_len) };
+            Raster::from_px(w, h, bytes.to_vec()).unwrap_or_else(|| Raster::new(w, h))
+        } else {
+            Raster::new(w, h)
+        };
+        if eng.doc.update_text_layer(idx as usize, meta, raster) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_delete_layer(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.doc.delete_layer(idx as usize) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_move_layer(e: u32, from: u32, to: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.doc.move_layer(from as usize, to as usize) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_duplicate_layer(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| eng.doc.duplicate_layer(idx as usize).map(|i| i as u32).unwrap_or(u32::MAX))
+        .unwrap_or(u32::MAX)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_merge_down(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.doc.merge_down(idx as usize) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_flatten(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc.flatten();
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_visible(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc
+            .layers
+            .get(idx as usize)
+            .map(|l| l.visible as u32)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_set_layer_visible(e: u32, idx: u32, v: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            l.visible = v != 0;
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_opacity(e: u32, idx: u32) -> f32 {
+    with_engine(e, |eng| {
+        eng.doc
+            .layers
+            .get(idx as usize)
+            .map(|l| l.opacity)
+            .unwrap_or(1.0)
+    })
+    .unwrap_or(1.0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_set_layer_opacity(e: u32, idx: u32, o: f32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            l.opacity = o.clamp(0.0, 1.0);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_blend(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc
+            .layers
+            .get(idx as usize)
+            .map(|l| l.blend.to_u8() as u32)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_set_layer_blend(e: u32, idx: u32, b: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            l.blend = BlendMode::from_u8(b as u8);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_set_layer_name(e: u32, idx: u32, name_ptr: u32, name_len: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            l.name = read_str(name_ptr, name_len);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_name(e: u32, idx: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        let name = eng
+            .doc
+            .layers
+            .get(idx as usize)
+            .map(|l| l.name.clone())
+            .unwrap_or_default();
+        eng.out_bytes = name.into_bytes();
+        (eng.out_bytes.len(), eng.out_bytes.as_ptr() as u32)
+    }) {
+        Some((len, ptr)) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_is_text(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc
+            .layers
+            .get(idx as usize)
+            .map(|l| l.text.is_some() as u32)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_text_meta(e: u32, idx: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        let s = eng
+            .doc
+            .layers
+            .get(idx as usize)
+            .map(text_meta_json)
+            .unwrap_or_default();
+        eng.out_bytes = s.into_bytes();
+        (eng.out_bytes.len(), eng.out_bytes.as_ptr() as u32)
+    }) {
+        Some((len, ptr)) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_get_layer_rgba(e: u32, idx: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get(idx as usize) {
+            eng.out_layer = l.raster.clone();
+            Some((eng.out_layer.px.len(), eng.out_layer.px.as_ptr() as u32))
+        } else {
+            None
+        }
+    }) {
+        Some(Some((len, ptr))) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_set_layer_rgba(e: u32, idx: u32, ptr: u32, len: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            let bytes = unsafe { slice_at(ptr, len) };
+            if bytes.len() == l.raster.px.len() {
+                l.raster.px.copy_from_slice(bytes);
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_clear_layer(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.doc.clear_layer(idx as usize) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_thumbnail(e: u32, idx: u32, max_side: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        let t = eng.doc.layer_thumbnail(idx as usize, max_side.max(16).min(512))?;
+        eng.out_thumb = Some(t);
+        let (w, h, px) = eng.out_thumb.as_ref()?;
+        Some((*w, *h, px.len(), px.as_ptr() as u32))
+    }) {
+        Some(Some((w, h, len, ptr))) => {
+            unsafe { write_out_wh(out, w, h, len, ptr) };
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_composite(e: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        let r = eng.refresh_composite();
+        (r.px.len(), r.px.as_ptr() as u32)
+    }) {
+        Some((len, ptr)) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+// ================= 画笔 =================
+
+#[no_mangle]
+pub extern "C" fn mya_brush_stroke(
+    e: u32,
+    idx: u32,
+    pts_ptr: u32,
+    pts_count: u32,
+    size: f32,
+    hardness: f32,
+    opacity: f32,
+    color: u32,
+    erase: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let pts = unsafe { f32_at(pts_ptr, pts_count * 3) };
+        let mut v: Vec<BrushPoint> = Vec::with_capacity(pts_count as usize);
+        for c in pts.chunks_exact(3) {
+            v.push(BrushPoint {
+                x: c[0],
+                y: c[1],
+                pressure: c[2],
+            });
+        }
+        if v.is_empty() {
+            return 0;
+        }
+        let p = BrushParams {
+            size,
+            hardness,
+            opacity,
+            color: Rgba::from_u32(color),
+            erase: erase != 0,
+        };
+        let mask = if eng.doc.sel_active {
+            Some(&eng.doc.selection)
+        } else {
+            None
+        };
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            brush::stroke(&mut l.raster, mask, &v, &p);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 选区 =================
+
+fn sel_refresh(eng: &mut Engine) {
+    eng.doc.sel_active = eng.doc.selection.any();
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_active(e: u32) -> u32 {
+    with_engine(e, |eng| eng.doc.sel_active as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_set_none(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc.selection.clear();
+        eng.doc.sel_active = false;
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_set_all(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc.selection.set_all();
+        eng.doc.sel_active = true;
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_invert(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc.selection.invert();
+        sel_refresh(eng);
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_shape(
+    e: u32,
+    kind: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    mode: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        selection::shape(
+            &mut eng.doc.selection,
+            SelMode::from_u8(mode as u8),
+            kind,
+            x0,
+            y0,
+            x1,
+            y1,
+        );
+        sel_refresh(eng);
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_lasso(e: u32, pts_ptr: u32, pts_count: u32, mode: u32) -> u32 {
+    with_engine(e, |eng| {
+        let pts = unsafe { f32_at(pts_ptr, pts_count * 2) };
+        let v: Vec<(f32, f32)> = pts.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        selection::lasso(&mut eng.doc.selection, SelMode::from_u8(mode as u8), &v);
+        sel_refresh(eng);
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_wand(
+    e: u32,
+    layer_idx: u32,
+    x: f32,
+    y: f32,
+    tolerance: f32,
+    contiguous: u32,
+    sample_merged: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let src = if sample_merged != 0 {
+            eng.refresh_composite().clone()
+        } else if let Some(l) = eng.doc.layers.get(layer_idx as usize) {
+            l.raster.clone()
+        } else {
+            return 0;
+        };
+        let (x, y) = (x.floor() as u32, y.floor() as u32);
+        selection::wand(
+            &mut eng.doc.selection,
+            &src,
+            x,
+            y,
+            tolerance,
+            contiguous != 0,
+        );
+        sel_refresh(eng);
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_mask(e: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        eng.out_mask = eng.doc.selection.clone();
+        (eng.out_mask.data.len(), eng.out_mask.data.as_ptr() as u32)
+    }) {
+        Some((len, ptr)) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_clear(e: u32, layer_idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(layer_idx as usize) {
+            selection::clear_pixels(&mut l.raster, &eng.doc.selection.clone());
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_sel_fill(e: u32, layer_idx: u32, color: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(layer_idx as usize) {
+            selection::fill_pixels(&mut l.raster, &eng.doc.selection.clone(), Rgba::from_u32(color));
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 滤镜 =================
+
+fn filter_mask(eng: &Engine) -> Option<&crate::mask::Mask> {
+    if eng.doc.sel_active {
+        Some(&eng.doc.selection)
+    } else {
+        None
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_bc(e: u32, idx: u32, brightness: f32, contrast: f32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::brightness_contrast(&mut l.raster, m.as_ref(), brightness, contrast);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_hsl(e: u32, idx: u32, hue_deg: f32, sat: f32, light: f32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::hue_saturation(&mut l.raster, m.as_ref(), hue_deg, sat, light);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_blur(e: u32, idx: u32, radius: f32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::gaussian_blur(&mut l.raster, m.as_ref(), radius);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 历史 =================
+
+#[no_mangle]
+pub extern "C" fn mya_history_begin(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.history.begin(&eng.doc);
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_commit(e: u32, label_ptr: u32, label_len: u32) -> u32 {
+    with_engine(e, |eng| {
+        let label = read_str(label_ptr, label_len);
+        if eng.history.commit(label, &eng.doc) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_cancel(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.history.cancel();
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_undo(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.history.undo(&mut eng.doc) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_redo(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.history.redo(&mut eng.doc) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_can_undo(e: u32) -> u32 {
+    with_engine(e, |eng| eng.history.can_undo() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_can_redo(e: u32) -> u32 {
+    with_engine(e, |eng| eng.history.can_redo() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_undo_depth(e: u32) -> u32 {
+    with_engine(e, |eng| eng.history.undo.len() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_redo_depth(e: u32) -> u32 {
+    with_engine(e, |eng| eng.history.redo.len() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_undo_label(e: u32, i: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        let label = eng
+            .history
+            .undo
+            .get(i as usize)
+            .map(|x| x.label.clone())
+            .unwrap_or_default();
+        eng.out_bytes = label.into_bytes();
+        (eng.out_bytes.len(), eng.out_bytes.as_ptr() as u32)
+    }) {
+        Some((len, ptr)) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_history_goto(e: u32, target: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.history.goto(&mut eng.doc, target as usize) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 编码 / 文件 =================
+
+#[no_mangle]
+pub extern "C" fn mya_encode_png(e: u32, layer_idx: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        let bytes = if layer_idx == u32::MAX {
+            let r = eng.refresh_composite();
+            codec::encode_png(r)
+        } else if let Some(l) = eng.doc.layers.get(layer_idx as usize) {
+            codec::encode_png(&l.raster)
+        } else {
+            Vec::new()
+        };
+        if bytes.is_empty() {
+            None
+        } else {
+            eng.out_bytes = bytes;
+            Some((eng.out_bytes.len(), eng.out_bytes.as_ptr() as u32))
+        }
+    }) {
+        Some(Some((len, ptr))) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_encode_jpeg(e: u32, layer_idx: u32, quality: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        let bytes = if layer_idx == u32::MAX {
+            let r = eng.refresh_composite();
+            codec::encode_jpeg(r, quality as u8)
+        } else if let Some(l) = eng.doc.layers.get(layer_idx as usize) {
+            codec::encode_jpeg(&l.raster, quality as u8)
+        } else {
+            Vec::new()
+        };
+        if bytes.is_empty() {
+            None
+        } else {
+            eng.out_bytes = bytes;
+            Some((eng.out_bytes.len(), eng.out_bytes.as_ptr() as u32))
+        }
+    }) {
+        Some(Some((len, ptr))) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_import_layer(e: u32, name_ptr: u32, name_len: u32) -> u32 {
+    with_engine(e, |eng| {
+        let Some((w, h, px)) = eng.imported.clone() else {
+            return u32::MAX;
+        };
+        let name = read_str(name_ptr, name_len);
+        let name = if name.is_empty() {
+            String::from("导入图层")
+        } else {
+            name
+        };
+        let idx = eng.doc.add_raster_layer(name);
+        if let Some(l) = eng.doc.layers.get_mut(idx) {
+            blit_into(&mut l.raster, w, h, &px);
+        }
+        idx as u32
+    })
+    .unwrap_or(u32::MAX)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_import_size(e: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| eng.imported.as_ref().map(|(w, h, _)| (*w, *h))) {
+        Some(Some((w, h))) => {
+            unsafe {
+                write_u32(out, w);
+                write_u32(out + 4, h);
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_project_bytes(e: u32, out: u32) -> u32 {
+    match with_engine(e, |eng| {
+        eng.out_bytes = eng.doc.to_bytes();
+        (eng.out_bytes.len(), eng.out_bytes.as_ptr() as u32)
+    }) {
+        Some((len, ptr)) => {
+            unsafe { write_out(out, len, ptr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mya_load_project(e: u32, ptr: u32, len: u32) -> u32 {
+    with_engine(e, |eng| {
+        let bytes = unsafe { slice_at(ptr, len) };
+        if let Some(doc) = Document::from_bytes(bytes) {
+            if doc.w == 0 || doc.h == 0 || doc.layers.is_empty() {
+                return 0;
+            }
+            eng.doc = doc;
+            eng.reset_buffers();
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// 保留入口，避免链接器优化掉（同时便于调试）
+#[no_mangle]
+pub extern "C" fn mya_engine_size(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc.layers.iter().map(|l| l.raster.px.len() as u64).sum::<u64>() as u32
+    })
+    .unwrap_or(0)
+}

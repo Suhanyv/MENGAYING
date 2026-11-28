@@ -1,0 +1,68 @@
+//! MENGAYING 核心引擎：文档 + 历史 + 可复用导出缓冲
+
+pub mod abi;
+pub mod brush;
+pub mod codec;
+pub mod composite;
+pub mod document;
+pub mod filters;
+pub mod history;
+pub mod layer;
+pub mod mask;
+pub mod raster;
+pub mod selection;
+pub mod types;
+
+pub use document::Document;
+pub use history::History;
+pub use types::{BlendMode, Rgba};
+
+/// 引擎实例：文档 + 历史 + 内部输出缓冲。
+pub struct Engine {
+    pub doc: Document,
+    pub history: History,
+    /// 最近复合结果（前端显示用，可复用导出缓冲）
+    pub out_rgba: raster::Raster,
+    /// 选区掩码导出缓冲
+    pub out_mask: mask::Mask,
+    /// 单图层像素导出缓冲
+    pub out_layer: raster::Raster,
+    /// 缩略图导出缓冲 (w, h, rgba)
+    pub out_thumb: Option<(u32, u32, Vec<u8>)>,
+    /// 字节导出缓冲（PNG/JPG/工程文件/字符串）
+    pub out_bytes: Vec<u8>,
+    /// 最近解码的图像（导入用）
+    pub imported: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl Engine {
+    pub fn new(w: u32, h: u32, background: Rgba) -> Self {
+        let doc = Document::new(w, h, background);
+        let out_rgba = raster::Raster::new(w, h);
+        let out_mask = mask::Mask::new(w, h);
+        let out_layer = raster::Raster::new(w, h);
+        Self {
+            doc,
+            history: History::new(50),
+            out_rgba,
+            out_mask,
+            out_layer,
+            out_thumb: None,
+            out_bytes: Vec::new(),
+            imported: None,
+        }
+    }
+
+    /// 刷新复合缓存并返回引用
+    pub fn refresh_composite(&mut self) -> &raster::Raster {
+        self.out_rgba = self.doc.composite();
+        &self.out_rgba
+    }
+
+    /// 加载工程后重置导出缓冲尺寸
+    pub fn reset_buffers(&mut self) {
+        self.out_rgba = raster::Raster::new(self.doc.w, self.doc.h);
+        self.out_mask = mask::Mask::new(self.doc.w, self.doc.h);
+        self.out_layer = raster::Raster::new(self.doc.w, self.doc.h);
+    }
+}
