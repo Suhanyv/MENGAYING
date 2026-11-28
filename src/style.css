@@ -214,6 +214,8 @@ input[type="range"] {
 
 .overlay-canvas {
   z-index: 2;
+  /* 关键：禁用触摸手势，防止数位板笔输入被浏览器当手势拦截 */
+  touch-action: none;
 }
 
 .statusbar {

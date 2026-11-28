@@ -12,7 +12,8 @@ export class BrushTool extends Tool {
   protected lastScreen: Vec2 = { x: -1e9, y: -1e9 };
 
   onPointerDown(e: PointerEvent, doc: Vec2, screen: Vec2): void {
-    if (e.button !== 0 && e.button !== 1) return;
+    // 0=左键/笔尖，1=中键，5=笔尾橡皮
+    if (e.button !== 0 && e.button !== 1 && e.button !== 5) return;
     this.drawing = true;
     this.pts = [{ x: doc.x, y: doc.y, pressure: pressureOf(e) }];
     this.lastDoc = doc;

@@ -116,6 +116,7 @@ export class App implements AppLike {
   private transformStartDist = 0;
   private transformStartAngle = 0;
   private transformCorner: Vec2 = { x: 0, y: 0 };
+  private penErase = false;
 
   private gl: GLView;
   private tools = new Map<string, Tool>();
@@ -429,7 +430,7 @@ export class App implements AppLike {
       hardness: this.state.brushHardness,
       opacity: this.state.brushOpacity,
       color: packColor(r, g, b),
-      erase: this.activeTool.id === "eraser",
+      erase: this.penErase || this.activeTool.id === "eraser",
     };
   }
 
@@ -1871,8 +1872,12 @@ export class App implements AppLike {
   private bindInput(): void {
     this.overlayCanvas.addEventListener("pointerdown", (e) => {
       this.overlayCanvas.setPointerCapture(e.pointerId);
+      // 笔/触摸：阻止浏览器默认手势与合成鼠标事件
+      if (e.pointerType !== "mouse") e.preventDefault();
       const p = this.posFromEvent(e);
       this.lastMouseDoc = p.doc;
+      // 数位笔笔尾橡皮（button 5）
+      this.penErase = e.button === 5;
       if (this.transformState) {
         this.handleTransformDown(p.doc, e);
         return;
@@ -1885,22 +1890,30 @@ export class App implements AppLike {
       this.activeTool.onPointerDown(e, p.doc, p.screen);
     });
     this.overlayCanvas.addEventListener("pointermove", (e) => {
-      const p = this.posFromEvent(e);
-      this.lastMouseDoc = p.doc;
-      if (this.transformState) {
-        this.handleTransformMove(p.doc);
-        return;
+      // 合并笔事件：数位板高频采样逐点处理，笔迹更平滑
+      const coalesced =
+        typeof e.getCoalescedEvents === "function" && e.getCoalescedEvents().length > 0
+          ? e.getCoalescedEvents()
+          : [e];
+      for (const ce of coalesced) {
+        const p = this.posFromEvent(ce);
+        this.lastMouseDoc = p.doc;
+        if (this.transformState) {
+          this.handleTransformMove(p.doc);
+          continue;
+        }
+        if (this.panState) {
+          this.viewport.panBy(p.screen.x - this.panState.last.x, p.screen.y - this.panState.last.y);
+          this.viewport.clampPan();
+          this.panState.last = p.screen;
+          continue;
+        }
+        this.activeTool.onPointerMove(ce, p.doc, p.screen);
       }
-      if (this.panState) {
-        this.viewport.panBy(p.screen.x - this.panState.last.x, p.screen.y - this.panState.last.y);
-        this.viewport.clampPan();
-        this.panState.last = p.screen;
-        return;
-      }
-      this.activeTool.onPointerMove(e, p.doc, p.screen);
     });
     const endPointer = (e: PointerEvent) => {
       const p = this.posFromEvent(e);
+      this.penErase = false;
       if (this.transformState) {
         this.handleTransformUp();
         return;
