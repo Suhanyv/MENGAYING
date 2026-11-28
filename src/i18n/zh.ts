@@ -61,6 +61,7 @@ export default {
   "layers.flatten": "拼合图像",
   "layers.opacity": "不透明度",
   "layers.blend": "混合模式",
+  "layers.visible": "显示/隐藏图层",
 
   "blend.0": "正常",
   "blend.1": "正片叠底",

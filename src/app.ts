@@ -666,10 +666,12 @@ export class App implements AppLike {
   // ================= 历史 =================
 
   undo(): void {
+    this.engine.historyCancel();
     if (this.engine.historyUndo()) this.refresh();
   }
 
   redo(): void {
+    this.engine.historyCancel();
     if (this.engine.historyRedo()) this.refresh();
   }
 

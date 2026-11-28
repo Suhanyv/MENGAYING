@@ -61,6 +61,7 @@ export default {
   "layers.flatten": "Flatten Image",
   "layers.opacity": "Opacity",
   "layers.blend": "Blend Mode",
+  "layers.visible": "Show/Hide Layer",
 
   "blend.0": "Normal",
   "blend.1": "Multiply",

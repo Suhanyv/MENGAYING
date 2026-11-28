@@ -518,10 +518,21 @@ export class Engine {
   }
 }
 
-/** 加载 WASM 模块 */
+/** 加载 WASM 模块（带 streaming 降级，兼容 Tauri 生产环境） */
 export async function loadEngineModule(): Promise<WasmExports> {
-  const res = await fetch("/engine/engine.wasm");
-  const { instance } = await WebAssembly.instantiateStreaming(res, {});
+  const url = "/engine/engine.wasm";
+  if (typeof WebAssembly.instantiateStreaming === "function") {
+    try {
+      const res = await fetch(url);
+      const { instance } = await WebAssembly.instantiateStreaming(res, {});
+      return instance.exports as unknown as WasmExports;
+    } catch {
+      // MIME 不支持时降级到 ArrayBuffer 实例化
+    }
+  }
+  const res = await fetch(url);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const { instance } = await WebAssembly.instantiate(bytes, {});
   return instance.exports as unknown as WasmExports;
 }
 

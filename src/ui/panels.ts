@@ -75,10 +75,10 @@ export class LayersPanel {
       const row = h("div", "layer-row" + (i === active ? " active" : ""));
 
       const eye = h("button", "layer-eye", eng.layerVisible(i) ? "👁" : "–");
-      eye.title = t("layers.opacity");
+      eye.title = t("layers.visible");
       eye.addEventListener("click", (e) => {
         e.stopPropagation();
-        this.app.commit(t("layers.add"), () => eng.setLayerVisible(i, !eng.layerVisible(i)));
+        this.app.commit(t("layers.visible"), () => eng.setLayerVisible(i, !eng.layerVisible(i)));
       });
 
       const cv = document.createElement("canvas");
