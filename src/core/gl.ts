@@ -32,7 +32,8 @@ export class GLView {
       out vec2 vUV;
       void main() {
         vec2 pos = uRect + aPos * uSize;
-        vUV = aPos * 0.5 + 0.5;
+        // 纹理第一行 = 图像顶部，而 NDC 上方 y=+1，翻转 V 采样
+        vUV = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
         gl_Position = vec4(pos, 0.0, 1.0);
       }`,
     );
