@@ -189,3 +189,163 @@ pub fn gaussian_blur(r: &mut Raster, mask: Option<&Mask>, radius: f32) {
     }
     *r = a;
 }
+
+// ================= 更多调整 =================
+
+/// 反相（保留 alpha）
+pub fn invert(r: &mut Raster, mask: Option<&Mask>) {
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(m) = mask {
+                if !m.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            r.set(x, y, Rgba::new(255 - p.r, 255 - p.g, 255 - p.b, p.a));
+        }
+    }
+}
+
+/// 去色
+pub fn desaturate(r: &mut Raster, mask: Option<&Mask>) {
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(m) = mask {
+                if !m.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            let l = (0.299 * p.r as f32 + 0.587 * p.g as f32 + 0.114 * p.b as f32).round() as u8;
+            r.set(x, y, Rgba::new(l, l, l, p.a));
+        }
+    }
+}
+
+/// 阈值：level 0..255
+pub fn threshold(r: &mut Raster, mask: Option<&Mask>, level: f32) {
+    let level = level.clamp(0.0, 255.0);
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(m) = mask {
+                if !m.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            let l = (0.299 * p.r as f32 + 0.587 * p.g as f32 + 0.114 * p.b as f32) as f32;
+            let v = if l < level { 0 } else { 255 };
+            r.set(x, y, Rgba::new(v, v, v, p.a));
+        }
+    }
+}
+
+/// 海报化：levels 2..=32
+pub fn posterize(r: &mut Raster, mask: Option<&Mask>, levels: u32) {
+    let levels = levels.clamp(2, 32) as f32;
+    let step = 255.0 / (levels - 1.0);
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(m) = mask {
+                if !m.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            let q = |v: u8| ((v as f32 / step).round() * step).round().clamp(0.0, 255.0) as u8;
+            r.set(x, y, Rgba::new(q(p.r), q(p.g), q(p.b), p.a));
+        }
+    }
+}
+
+/// 色阶：black/white 0..255，gamma 0.1..10
+pub fn levels(r: &mut Raster, mask: Option<&Mask>, black: f32, white: f32, gamma: f32) {
+    let black = black.clamp(0.0, 254.0);
+    let white = white.clamp(black + 1.0, 255.0);
+    let gamma = gamma.clamp(0.1, 10.0);
+    let scale = 255.0 / (white - black);
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(m) = mask {
+                if !m.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            let f = |v: u8| {
+                let t = ((v as f32 - black) * scale).clamp(0.0, 255.0) / 255.0;
+                (t.powf(1.0 / gamma) * 255.0).round().clamp(0.0, 255.0) as u8
+            };
+            r.set(x, y, Rgba::new(f(p.r), f(p.g), f(p.b), p.a));
+        }
+    }
+}
+
+/// Catmull-Rom 曲线值（p0..p3 为 y 值，t 0..1 对应 p1..p2 段）
+fn catmull(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t)
+}
+
+/// 曲线调整：两个控制点 (x1,y1)、(x2,y2)（0..1），Catmull-Rom 生成 LUT
+pub fn curves(r: &mut Raster, mask: Option<&Mask>, x1: f32, y1: f32, x2: f32, y2: f32) {
+    let x1 = x1.clamp(0.0, 1.0);
+    let y1 = y1.clamp(0.0, 1.0);
+    let x2 = x2.clamp(0.0, 1.0);
+    let y2 = y2.clamp(0.0, 1.0);
+    let (x1, x2) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+    // 三个采样段：t ∈ [0, x1] 对应 (0,0)→(x1,y1)，[x1,x2] 对应 (x1,y1)→(x2,y2)，[x2,1] 对应 (x2,y2)→(1,1)
+    let mut lut = [0f32; 256];
+    for i in 0..256 {
+        let t = i as f32 / 255.0;
+        let v = if t <= x1 {
+            let tt = if x1 > 0.0 { t / x1 } else { 1.0 };
+            catmull(0.0, 0.0, y1, y2, tt)
+        } else if t <= x2 {
+            let tt = if x2 > x1 { (t - x1) / (x2 - x1) } else { 1.0 };
+            catmull(0.0, y1, y2, 1.0, tt)
+        } else {
+            let tt = if 1.0 > x2 { (t - x2) / (1.0 - x2) } else { 1.0 };
+            catmull(y1, y2, 1.0, 1.0, tt)
+        };
+        lut[i] = v.clamp(0.0, 1.0);
+    }
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(m) = mask {
+                if !m.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            let f = |v: u8| (lut[v as usize] * 255.0).round() as u8;
+            r.set(x, y, Rgba::new(f(p.r), f(p.g), f(p.b), p.a));
+        }
+    }
+}
+
+/// 锐化（反锐化掩膜）：out = orig + amount * (orig - blurred)，amount 0..1
+pub fn sharpen(r: &mut Raster, mask: Option<&Mask>, amount: f32) {
+    let amount = amount.clamp(0.0, 1.0);
+    let mut blurred = r.clone();
+    let m = mask.cloned();
+    gaussian_blur(&mut blurred, m.as_ref(), 1.2);
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(m) = mask {
+                if !m.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            let b = blurred.get(x, y);
+            let f = |v: u8, bv: u8| {
+                (v as f32 + amount * (v as f32 - bv as f32)).round().clamp(0.0, 255.0) as u8
+            };
+            r.set(x, y, Rgba::new(f(p.r, b.r), f(p.g, b.g), f(p.b, b.b), p.a));
+        }
+    }
+}

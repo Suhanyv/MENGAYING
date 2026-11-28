@@ -33,6 +33,13 @@ impl Rgba {
         ((self.r as u32) << 24) | ((self.g as u32) << 16) | ((self.b as u32) << 8) | (self.a as u32)
     }
 
+    /// 线性插值
+    pub fn lerp(a: Rgba, b: Rgba, t: f32) -> Rgba {
+        let t = t.clamp(0.0, 1.0);
+        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Rgba::new(l(a.r, b.r), l(a.g, b.g), l(a.b, b.b), l(a.a, b.a))
+    }
+
     /// 转成预乘 alpha 的 f32 分量（0..1）
     pub fn premul_f32(self) -> [f32; 4] {
         let a = self.a as f32 / 255.0;

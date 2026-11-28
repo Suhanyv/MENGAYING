@@ -15,10 +15,13 @@ use std::sync::Mutex;
 use crate::brush::{self, BrushParams, BrushPoint};
 use crate::codec;
 use crate::document::{text_meta_json, Document};
+use crate::fill;
 use crate::filters;
 use crate::layer::TextMeta;
+use crate::mask::Mask;
 use crate::raster::Raster;
 use crate::selection::{self, SelMode};
+use crate::transform;
 use crate::types::{BlendMode, Rgba};
 use crate::Engine;
 
@@ -1209,4 +1212,504 @@ pub extern "C" fn mya_engine_size(e: u32) -> u32 {
         eng.doc.layers.iter().map(|l| l.raster.px.len() as u64).sum::<u64>() as u32
     })
     .unwrap_or(0)
+}
+
+// ================= 变换 =================
+
+#[no_mangle]
+pub extern "C" fn mya_translate_layer(e: u32, idx: u32, dx: f32, dy: f32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            transform::translate(&mut l.raster, dx.round() as i64, dy.round() as i64);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_transform_layer(
+    e: u32,
+    idx: u32,
+    cx: f32,
+    cy: f32,
+    sx: f32,
+    sy: f32,
+    rot: f32,
+    tx: f32,
+    ty: f32,
+) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            transform::transform(&mut l.raster, None, cx, cy, sx, sy, rot, tx, ty);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// 对选区内像素做变换（自由变换选区内容）
+#[no_mangle]
+pub extern "C" fn mya_transform_selection(
+    e: u32,
+    idx: u32,
+    cx: f32,
+    cy: f32,
+    sx: f32,
+    sy: f32,
+    rot: f32,
+    tx: f32,
+    ty: f32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let m = eng.doc.selection.clone();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            transform::transform(&mut l.raster, Some(&m), cx, cy, sx, sy, rot, tx, ty);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 油漆桶 / 渐变 =================
+
+#[no_mangle]
+pub extern "C" fn mya_bucket_fill(
+    e: u32,
+    idx: u32,
+    x: f32,
+    y: f32,
+    tolerance: f32,
+    contiguous: u32,
+    color: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            fill::bucket(
+                &mut l.raster,
+                x.floor() as u32,
+                y.floor() as u32,
+                tolerance,
+                contiguous != 0,
+                Rgba::from_u32(color),
+            );
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_gradient(
+    e: u32,
+    idx: u32,
+    kind: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    c0: u32,
+    c1: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let m = if eng.doc.sel_active {
+            Some(eng.doc.selection.clone())
+        } else {
+            None
+        };
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            fill::gradient(
+                &mut l.raster,
+                m.as_ref(),
+                kind,
+                x0,
+                y0,
+                x1,
+                y1,
+                Rgba::from_u32(c0),
+                Rgba::from_u32(c1),
+            );
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 更多调整 =================
+
+#[no_mangle]
+pub extern "C" fn mya_filter_invert(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::invert(&mut l.raster, m.as_ref());
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_desaturate(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::desaturate(&mut l.raster, m.as_ref());
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_threshold(e: u32, idx: u32, level: f32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::threshold(&mut l.raster, m.as_ref(), level);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_posterize(e: u32, idx: u32, levels: u32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::posterize(&mut l.raster, m.as_ref(), levels);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_levels(e: u32, idx: u32, black: f32, white: f32, gamma: f32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::levels(&mut l.raster, m.as_ref(), black, white, gamma);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_curves(e: u32, idx: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::curves(&mut l.raster, m.as_ref(), x1, y1, x2, y2);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_filter_sharpen(e: u32, idx: u32, amount: f32) -> u32 {
+    with_engine(e, |eng| {
+        let m = filter_mask(eng).cloned();
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            filters::sharpen(&mut l.raster, m.as_ref(), amount);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 裁剪 / 画布调整 =================
+
+#[no_mangle]
+pub extern "C" fn mya_crop(e: u32, x: f32, y: f32, w: f32, h: f32) -> u32 {
+    with_engine(e, |eng| {
+        let (x, y) = (x.floor() as u32, y.floor() as u32);
+        let (w, h) = (w.floor().max(1.0) as u32, h.floor().max(1.0) as u32);
+        if eng.doc.crop(x, y, w, h) {
+            eng.reset_buffers();
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_resize_canvas(e: u32, w: u32, h: u32, anchor: u32) -> u32 {
+    with_engine(e, |eng| {
+        if eng.doc.resize_canvas(w, h, anchor) {
+            eng.reset_buffers();
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ================= 图层蒙版 =================
+
+#[no_mangle]
+pub extern "C" fn mya_layer_add_mask(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            l.mask = Some(Mask::filled(eng.doc.w, eng.doc.h, 255));
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_remove_mask(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            l.mask = None;
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_has_mask(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.doc
+            .layers
+            .get(idx as usize)
+            .map(|l| l.mask.is_some() as u32)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_layer_apply_mask(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        let Some(l) = eng.doc.layers.get_mut(idx as usize) else {
+            return 0;
+        };
+        let Some(m) = l.mask.take() else {
+            return 0;
+        };
+        for i in (0..l.raster.px.len()).step_by(4) {
+            let a = l.raster.px[i + 3] as u32 * m.data[i / 4] as u32 / 255;
+            l.raster.px[i + 3] = a as u8;
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
+fn mask_pts(pts_ptr: u32, pts_count: u32) -> Vec<BrushPoint> {
+    let pts = unsafe { f32_at(pts_ptr, pts_count * 3) };
+    pts.chunks_exact(3)
+        .map(|c| BrushPoint {
+            x: c[0],
+            y: c[1],
+            pressure: c[2],
+        })
+        .collect()
+}
+
+/// 开始蒙版笔迹：掩码灰度 → 暂存位图，画笔颜色黑=隐藏/白=显示
+#[no_mangle]
+pub extern "C" fn mya_mask_begin(
+    e: u32,
+    idx: u32,
+    pts_ptr: u32,
+    pts_count: u32,
+    size: f32,
+    hardness: f32,
+    opacity: f32,
+    erase: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let v = mask_pts(pts_ptr, pts_count);
+        if v.is_empty() {
+            return 0;
+        }
+        let Some(l) = eng.doc.layers.get(idx as usize) else {
+            return 0;
+        };
+        let Some(m) = l.mask.clone() else {
+            return 0;
+        };
+        let mut scratch = Raster::new(eng.doc.w, eng.doc.h);
+        for i in 0..m.data.len() {
+            let g = m.data[i];
+            scratch.px[i * 4] = g;
+            scratch.px[i * 4 + 1] = g;
+            scratch.px[i * 4 + 2] = g;
+            scratch.px[i * 4 + 3] = 255;
+        }
+        let color = if erase != 0 { Rgba::WHITE } else { Rgba::BLACK };
+        let p = BrushParams {
+            size,
+            hardness,
+            opacity,
+            color,
+            erase: false,
+        };
+        let mut sess = brush::StrokeSession::begin(p, v[0]);
+        let rest: Vec<BrushPoint> = v.into_iter().skip(1).collect();
+        sess.append(&mut scratch, None, &rest);
+        eng.mask_scratch = Some((idx, scratch, sess));
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_mask_append(e: u32, pts_ptr: u32, pts_count: u32) -> u32 {
+    with_engine(e, |eng| {
+        let v = mask_pts(pts_ptr, pts_count);
+        if v.is_empty() {
+            return 0;
+        }
+        let Some((_, scratch, sess)) = eng.mask_scratch.as_mut() else {
+            return 0;
+        };
+        sess.append(scratch, None, &v);
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_mask_end(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        let Some((idx, mut scratch, mut sess)) = eng.mask_scratch.take() else {
+            return 0;
+        };
+        sess.finish(&mut scratch, None);
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            if let Some(m) = l.mask.as_mut() {
+                for i in 0..m.data.len() {
+                    m.data[i] = scratch.px[i * 4];
+                }
+                return 1;
+            }
+        }
+        0
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_mask_cancel(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.mask_scratch = None;
+        1
+    })
+    .unwrap_or(0)
+}
+
+// ================= 内部剪贴板 =================
+
+#[no_mangle]
+pub extern "C" fn mya_clip_copy(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        // 有选区：复制选区包围盒；否则复制整个图层
+        if eng.doc.sel_active {
+            let Some((x0, y0, x1, y1)) = eng.doc.selection.bounds() else {
+                return 0;
+            };
+            let w = x1 - x0 + 1;
+            let h = y1 - y0 + 1;
+            let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+            let Some(l) = eng.doc.layers.get(idx as usize) else {
+                return 0;
+            };
+            for j in 0..h {
+                for i in 0..w {
+                    let sx = x0 + i;
+                    let sy = y0 + j;
+                    if eng.doc.selection.get(sx, sy) {
+                        let p = l.raster.get(sx, sy);
+                        let o = ((j * w + i) * 4) as usize;
+                        px[o] = p.r;
+                        px[o + 1] = p.g;
+                        px[o + 2] = p.b;
+                        px[o + 3] = p.a;
+                    }
+                }
+            }
+            eng.clip = Some((x0, y0, w, h, px));
+            1
+        } else if let Some(l) = eng.doc.layers.get(idx as usize) {
+            eng.clip = Some((0, 0, l.raster.w, l.raster.h, l.raster.px.clone()));
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_clip_paste(e: u32, name_ptr: u32, name_len: u32) -> u32 {
+    with_engine(e, |eng| {
+        let Some((x, y, w, h, px)) = eng.clip.clone() else {
+            return u32::MAX;
+        };
+        let name = read_str(name_ptr, name_len);
+        let name = if name.is_empty() {
+            String::from("粘贴图层")
+        } else {
+            name
+        };
+        let idx = eng.doc.add_raster_layer(name);
+        if let Some(l) = eng.doc.layers.get_mut(idx) {
+            for j in 0..h {
+                for i in 0..w {
+                    let sx = x + i;
+                    let sy = y + j;
+                    if sx < l.raster.w && sy < l.raster.h {
+                        let o = ((j * w + i) * 4) as usize;
+                        l.raster.set(sx, sy, Rgba::new(px[o], px[o + 1], px[o + 2], px[o + 3]));
+                    }
+                }
+            }
+        }
+        idx as u32
+    })
+    .unwrap_or(u32::MAX)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_clip_has(e: u32) -> u32 {
+    with_engine(e, |eng| eng.clip.is_some() as u32).unwrap_or(0)
 }

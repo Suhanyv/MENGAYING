@@ -5,12 +5,14 @@ pub mod brush;
 pub mod codec;
 pub mod composite;
 pub mod document;
+pub mod fill;
 pub mod filters;
 pub mod history;
 pub mod layer;
 pub mod mask;
 pub mod raster;
 pub mod selection;
+pub mod transform;
 pub mod types;
 
 pub use document::Document;
@@ -35,6 +37,10 @@ pub struct Engine {
     pub imported: Option<(u32, u32, Vec<u8>)>,
     /// 进行中的笔迹会话（实时预览）
     pub stroke_session: Option<(u32, brush::StrokeSession)>,
+    /// 蒙版画笔会话（实时预览）：(图层索引, 灰度暂存位图, 笔迹会话)
+    pub mask_scratch: Option<(u32, raster::Raster, brush::StrokeSession)>,
+    /// 内部剪贴板：(x, y, w, h, rgba)
+    pub clip: Option<(u32, u32, u32, u32, Vec<u8>)>,
 }
 
 impl Engine {
@@ -53,6 +59,8 @@ impl Engine {
             out_bytes: Vec::new(),
             imported: None,
             stroke_session: None,
+            mask_scratch: None,
+            clip: None,
         }
     }
 

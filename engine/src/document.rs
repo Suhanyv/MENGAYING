@@ -183,6 +183,60 @@ impl Document {
         let l = self.layers.get(idx)?;
         downscale(&l.raster, max_side)
     }
+
+    // ---------- 裁剪 / 画布调整 ----------
+
+    /// 裁剪文档到 (x, y, w, h)（图层、蒙版、选区同步裁剪）
+    pub fn crop(&mut self, x: u32, y: u32, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        for l in self.layers.iter_mut() {
+            l.raster = crop_raster(&l.raster, x, y, w, h);
+            if let Some(m) = l.mask.as_mut() {
+                *m = crop_mask(m, x, y, w, h);
+            }
+        }
+        self.selection = crop_mask(&self.selection, x, y, w, h);
+        self.w = w;
+        self.h = h;
+        true
+    }
+
+    /// 调整画布大小：anchor 0=左上 1=上中 2=右上 3=左中 4=中心 5=右中 6=左下 7=下中 8=右下
+    pub fn resize_canvas(&mut self, w: u32, h: u32, anchor: u32) -> bool {
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return false;
+        }
+        let ax = (anchor % 3) as i64; // 0 左 1 中 2 右
+        let ay = (anchor / 3) as i64; // 0 上 1 中 2 下
+        let dx = match ax {
+            0 => 0,
+            1 => (w as i64 - self.w as i64) / 2,
+            _ => w as i64 - self.w as i64,
+        };
+        let dy = match ay {
+            0 => 0,
+            1 => (h as i64 - self.h as i64) / 2,
+            _ => h as i64 - self.h as i64,
+        };
+        for l in self.layers.iter_mut() {
+            let mut nr = Raster::new(w, h);
+            blit(&mut nr, &l.raster, dx, dy);
+            l.raster = nr;
+            if let Some(m) = l.mask.as_mut() {
+                let mut nm = Mask::new(w, h);
+                blit_mask(&mut nm, m, dx, dy);
+                *m = nm;
+            }
+        }
+        let mut ns = Mask::new(w, h);
+        blit_mask(&mut ns, &self.selection, dx, dy);
+        self.selection = ns;
+        self.w = w;
+        self.h = h;
+        true
+    }
 }
 
 /// 盒式平均降采样（thumbnails 用）
@@ -230,6 +284,61 @@ pub fn downscale(r: &Raster, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     Some((tw, th, out))
+}
+
+/// 带偏移的位图贴放（负偏移自动裁剪源区域）
+fn blit(dst: &mut Raster, src: &Raster, dx: i64, dy: i64) {
+    for sy in 0..src.h as i64 {
+        for sx in 0..src.w as i64 {
+            let nx = sx + dx;
+            let ny = sy + dy;
+            if nx >= 0 && ny >= 0 && (nx as u32) < dst.w && (ny as u32) < dst.h {
+                dst.set(nx as u32, ny as u32, src.get(sx as u32, sy as u32));
+            }
+        }
+    }
+}
+
+/// 掩码裁剪
+fn crop_raster(r: &Raster, x: u32, y: u32, w: u32, h: u32) -> Raster {
+    let mut out = Raster::new(w, h);
+    for j in 0..h {
+        for i in 0..w {
+            let sx = x + i;
+            let sy = y + j;
+            if sx < r.w && sy < r.h {
+                out.set(i, j, r.get(sx, sy));
+            }
+        }
+    }
+    out
+}
+
+fn crop_mask(m: &Mask, x: u32, y: u32, w: u32, h: u32) -> Mask {
+    let mut out = Mask::new(w, h);
+    for j in 0..h {
+        for i in 0..w {
+            let sx = x + i;
+            let sy = y + j;
+            if sx < m.w && sy < m.h {
+                out.set(i, j, m.get(sx, sy));
+            }
+        }
+    }
+    out
+}
+
+/// 掩码贴放
+fn blit_mask(dst: &mut Mask, src: &Mask, dx: i64, dy: i64) {
+    for sy in 0..src.h as i64 {
+        for sx in 0..src.w as i64 {
+            let nx = sx + dx;
+            let ny = sy + dy;
+            if nx >= 0 && ny >= 0 && (nx as u32) < dst.w && (ny as u32) < dst.h {
+                dst.set(nx as u32, ny as u32, src.get(sx as u32, sy as u32));
+            }
+        }
+    }
 }
 
 // ---------- 文本元数据 JSON ----------

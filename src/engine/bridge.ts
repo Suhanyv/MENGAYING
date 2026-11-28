@@ -85,6 +85,46 @@ export interface WasmExports {
   mya_import_size(e: number, out: number): number;
   mya_project_bytes(e: number, out: number): number;
   mya_load_project(e: number, ptr: number, len: number): number;
+  mya_translate_layer(e: number, idx: number, dx: number, dy: number): number;
+  mya_transform_layer(
+    e: number, idx: number, cx: number, cy: number, sx: number, sy: number,
+    rot: number, tx: number, ty: number,
+  ): number;
+  mya_transform_selection(
+    e: number, idx: number, cx: number, cy: number, sx: number, sy: number,
+    rot: number, tx: number, ty: number,
+  ): number;
+  mya_bucket_fill(
+    e: number, idx: number, x: number, y: number, tolerance: number,
+    contiguous: number, color: number,
+  ): number;
+  mya_gradient(
+    e: number, idx: number, kind: number, x0: number, y0: number, x1: number, y1: number,
+    c0: number, c1: number,
+  ): number;
+  mya_filter_invert(e: number, idx: number): number;
+  mya_filter_desaturate(e: number, idx: number): number;
+  mya_filter_threshold(e: number, idx: number, level: number): number;
+  mya_filter_posterize(e: number, idx: number, levels: number): number;
+  mya_filter_levels(e: number, idx: number, black: number, white: number, gamma: number): number;
+  mya_filter_curves(e: number, idx: number, x1: number, y1: number, x2: number, y2: number): number;
+  mya_filter_sharpen(e: number, idx: number, amount: number): number;
+  mya_crop(e: number, x: number, y: number, w: number, h: number): number;
+  mya_resize_canvas(e: number, w: number, h: number, anchor: number): number;
+  mya_layer_add_mask(e: number, idx: number): number;
+  mya_layer_remove_mask(e: number, idx: number): number;
+  mya_layer_has_mask(e: number, idx: number): number;
+  mya_layer_apply_mask(e: number, idx: number): number;
+  mya_mask_begin(
+    e: number, idx: number, ptsPtr: number, ptsCount: number,
+    size: number, hardness: number, opacity: number, erase: number,
+  ): number;
+  mya_mask_append(e: number, ptsPtr: number, ptsCount: number): number;
+  mya_mask_end(e: number): number;
+  mya_mask_cancel(e: number): number;
+  mya_clip_copy(e: number, idx: number): number;
+  mya_clip_paste(e: number, namePtr: number, nameLen: number): number;
+  mya_clip_has(e: number): number;
 }
 
 export function packColor(r: number, g: number, b: number, a = 255): number {
@@ -458,6 +498,125 @@ export class Engine {
 
   filterBlur(idx: number, radius: number): void {
     this.ex.mya_filter_blur(this.id, idx, radius);
+  }
+
+  filterInvert(idx: number): void {
+    this.ex.mya_filter_invert(this.id, idx);
+  }
+
+  filterDesaturate(idx: number): void {
+    this.ex.mya_filter_desaturate(this.id, idx);
+  }
+
+  filterThreshold(idx: number, level: number): void {
+    this.ex.mya_filter_threshold(this.id, idx, level);
+  }
+
+  filterPosterize(idx: number, levels: number): void {
+    this.ex.mya_filter_posterize(this.id, idx, levels);
+  }
+
+  filterLevels(idx: number, black: number, white: number, gamma: number): void {
+    this.ex.mya_filter_levels(this.id, idx, black, white, gamma);
+  }
+
+  filterCurves(idx: number, x1: number, y1: number, x2: number, y2: number): void {
+    this.ex.mya_filter_curves(this.id, idx, x1, y1, x2, y2);
+  }
+
+  filterSharpen(idx: number, amount: number): void {
+    this.ex.mya_filter_sharpen(this.id, idx, amount);
+  }
+
+  // ---------- 变换 ----------
+
+  translateLayer(idx: number, dx: number, dy: number): void {
+    this.ex.mya_translate_layer(this.id, idx, dx, dy);
+  }
+
+  transformLayer(idx: number, cx: number, cy: number, sx: number, sy: number, rot: number, tx: number, ty: number): void {
+    this.ex.mya_transform_layer(this.id, idx, cx, cy, sx, sy, rot, tx, ty);
+  }
+
+  transformSelection(idx: number, cx: number, cy: number, sx: number, sy: number, rot: number, tx: number, ty: number): void {
+    this.ex.mya_transform_selection(this.id, idx, cx, cy, sx, sy, rot, tx, ty);
+  }
+
+  // ---------- 填充 / 渐变 ----------
+
+  bucketFill(idx: number, x: number, y: number, tolerance: number, contiguous: boolean, color: number): void {
+    this.ex.mya_bucket_fill(this.id, idx, x, y, tolerance, contiguous ? 1 : 0, color);
+  }
+
+  gradient(idx: number, kind: 0 | 1, x0: number, y0: number, x1: number, y1: number, c0: number, c1: number): void {
+    this.ex.mya_gradient(this.id, idx, kind, x0, y0, x1, y1, c0, c1);
+  }
+
+  // ---------- 裁剪 / 画布 ----------
+
+  crop(x: number, y: number, w: number, h: number): void {
+    this.ex.mya_crop(this.id, x, y, w, h);
+  }
+
+  resizeCanvas(w: number, h: number, anchor: number): void {
+    this.ex.mya_resize_canvas(this.id, w, h, anchor);
+  }
+
+  // ---------- 图层蒙版 ----------
+
+  layerAddMask(idx: number): void {
+    this.ex.mya_layer_add_mask(this.id, idx);
+  }
+
+  layerRemoveMask(idx: number): void {
+    this.ex.mya_layer_remove_mask(this.id, idx);
+  }
+
+  layerHasMask(idx: number): boolean {
+    return this.ex.mya_layer_has_mask(this.id, idx) === 1;
+  }
+
+  layerApplyMask(idx: number): void {
+    this.ex.mya_layer_apply_mask(this.id, idx);
+  }
+
+  maskBegin(idx: number, pts: BrushPoint[], p: BrushParams): void {
+    if (pts.length === 0) return;
+    const b = this.packPoints(pts);
+    this.ex.mya_mask_begin(this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.erase ? 1 : 0);
+    this.freeBytes(b.ptr, b.len);
+  }
+
+  maskAppend(pts: BrushPoint[]): void {
+    if (pts.length === 0) return;
+    const b = this.packPoints(pts);
+    this.ex.mya_mask_append(this.id, b.ptr, pts.length);
+    this.freeBytes(b.ptr, b.len);
+  }
+
+  maskEnd(): void {
+    this.ex.mya_mask_end(this.id);
+  }
+
+  maskCancel(): void {
+    this.ex.mya_mask_cancel(this.id);
+  }
+
+  // ---------- 内部剪贴板 ----------
+
+  clipCopy(idx: number): boolean {
+    return this.ex.mya_clip_copy(this.id, idx) === 1;
+  }
+
+  clipPaste(name = ""): number {
+    const n = this.utf8(name);
+    const r = this.ex.mya_clip_paste(this.id, n.ptr, n.len);
+    this.freeBytes(n.ptr, n.len);
+    return r;
+  }
+
+  clipHas(): boolean {
+    return this.ex.mya_clip_has(this.id) === 1;
   }
 
   // ---------- 历史 ----------

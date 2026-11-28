@@ -205,7 +205,7 @@ impl StrokeSession {
                     y: (prev.y + pt.y) * 0.5,
                     pressure: (prev.pressure + pt.pressure) * 0.5,
                 };
-                if let (Some(f), Some(lm)) = (self.first, self.last_mid) {
+                if let (Some(_f), Some(lm)) = (self.first, self.last_mid) {
                     self.emit_quad(raster, mask, lm, prev, mid);
                 } else if let Some(f) = self.first {
                     // 起始段：第一个点 → 第一个中点（直线）

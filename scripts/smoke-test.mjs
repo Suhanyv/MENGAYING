@@ -124,6 +124,49 @@ check("mya_project_bytes", ex.mya_project_bytes(e, slot) === 1);
 // 10. 图层缩略图
 check("mya_layer_thumbnail", ex.mya_layer_thumbnail(e, 0, 32, slot) === 1);
 
+// ================= v0.2 功能 =================
+// 变换
+check("mya_translate_layer", ex.mya_translate_layer(e, 1, 5, 5) === 1);
+check("mya_transform_layer", ex.mya_transform_layer(e, 1, 32, 32, 1.2, 1.2, 0.3, 0, 0) === 1);
+// 油漆桶 / 渐变
+check("mya_bucket_fill", ex.mya_bucket_fill(e, 1, 10, 10, 20, 1, blue) === 1);
+check("mya_gradient", ex.mya_gradient(e, 1, 0, 2, 2, 60, 60, blue, red) === 1);
+// 更多调整
+check("mya_filter_invert", ex.mya_filter_invert(e, 1) === 1);
+check("mya_filter_desaturate", ex.mya_filter_desaturate(e, 1) === 1);
+check("mya_filter_threshold", ex.mya_filter_threshold(e, 1, 128) === 1);
+check("mya_filter_posterize", ex.mya_filter_posterize(e, 1, 4) === 1);
+check("mya_filter_levels", ex.mya_filter_levels(e, 1, 0, 255, 1.2) === 1);
+check("mya_filter_curves", ex.mya_filter_curves(e, 1, 0.3, 0.4, 0.7, 0.6) === 1);
+check("mya_filter_sharpen", ex.mya_filter_sharpen(e, 1, 0.5) === 1);
+// 裁剪 / 画布调整
+check("mya_crop", ex.mya_crop(e, 4, 4, 32, 32) === 1);
+check(
+  "裁剪后文档尺寸",
+  ex.mya_doc_size(e, slot) === 1 && mem().getUint32(slot, true) === 32 && mem().getUint32(slot + 4, true) === 32,
+);
+check("mya_resize_canvas", ex.mya_resize_canvas(e, 48, 48, 4) === 1);
+check(
+  "调整后文档尺寸",
+  ex.mya_doc_size(e, slot) === 1 && mem().getUint32(slot, true) === 48 && mem().getUint32(slot + 4, true) === 48,
+);
+// 图层蒙版
+check("mya_layer_add_mask", ex.mya_layer_add_mask(e, 0) === 1);
+check("mya_layer_has_mask", ex.mya_layer_has_mask(e, 0) === 1);
+const mpts = new Float32Array([5, 5, 1, 15, 10, 1, 25, 15, 1]);
+const mbuf = alloc(new Uint8Array(mpts.buffer));
+check("mya_mask_begin", ex.mya_mask_begin(e, 0, mbuf[0], 3, 8, 1, 1, 0) === 1);
+check("mya_mask_append", ex.mya_mask_append(e, mbuf[0], 3) === 1);
+check("mya_mask_end", ex.mya_mask_end(e) === 1);
+check("mya_layer_apply_mask", ex.mya_layer_apply_mask(e, 0) === 1);
+// 内部剪贴板
+check("mya_clip_copy(全层)", ex.mya_clip_copy(e, 0) === 1);
+check("mya_clip_has", ex.mya_clip_has(e) === 1);
+const layerCountBefore = ex.mya_layer_count(e);
+const pname = alloc(enc.encode("粘贴"));
+const pasteIdx = ex.mya_clip_paste(e, pname[0], pname[1]);
+check("mya_clip_paste", pasteIdx !== 0xffffffff && ex.mya_layer_count(e) === layerCountBefore + 1);
+
 ex.mya_destroy(e);
 console.log(failures === 0 ? "\n全部通过 ✔" : `\n${failures} 项失败 ✘`);
 process.exit(failures === 0 ? 0 : 1);
