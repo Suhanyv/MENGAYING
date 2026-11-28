@@ -1229,6 +1229,44 @@ pub extern "C" fn mya_translate_layer(e: u32, idx: u32, dx: f32, dy: f32) -> u32
     .unwrap_or(0)
 }
 
+/// 移动工具实时拖动：以原始快照 src 为基准，清空图层后按偏移 (dx,dy) 重贴
+#[no_mangle]
+pub extern "C" fn mya_shift_layer_from(
+    e: u32,
+    idx: u32,
+    ptr: u32,
+    len: u32,
+    dx: f32,
+    dy: f32,
+) -> u32 {
+    with_engine(e, |eng| {
+        let Some(l) = eng.doc.layers.get_mut(idx as usize) else {
+            return 0;
+        };
+        let bytes = unsafe { slice_at(ptr, len) };
+        if bytes.len() != l.raster.px.len() {
+            return 0;
+        }
+        let src = match Raster::from_px(l.raster.w, l.raster.h, bytes.to_vec()) {
+            Some(r) => r,
+            None => return 0,
+        };
+        l.raster.clear();
+        let (dx, dy) = (dx.round() as i64, dy.round() as i64);
+        for sy in 0..src.h {
+            for sx in 0..src.w {
+                let nx = sx as i64 + dx;
+                let ny = sy as i64 + dy;
+                if nx >= 0 && ny >= 0 && (nx as u32) < l.raster.w && (ny as u32) < l.raster.h {
+                    l.raster.set(nx as u32, ny as u32, src.get(sx, sy));
+                }
+            }
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
 #[no_mangle]
 pub extern "C" fn mya_transform_layer(
     e: u32,

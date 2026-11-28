@@ -86,6 +86,7 @@ export interface WasmExports {
   mya_project_bytes(e: number, out: number): number;
   mya_load_project(e: number, ptr: number, len: number): number;
   mya_translate_layer(e: number, idx: number, dx: number, dy: number): number;
+  mya_shift_layer_from(e: number, idx: number, ptr: number, len: number, dx: number, dy: number): number;
   mya_transform_layer(
     e: number, idx: number, cx: number, cy: number, sx: number, sy: number,
     rot: number, tx: number, ty: number,
@@ -532,6 +533,13 @@ export class Engine {
 
   translateLayer(idx: number, dx: number, dy: number): void {
     this.ex.mya_translate_layer(this.id, idx, dx, dy);
+  }
+
+  /** 移动工具实时拖动：清空图层并按偏移重贴原始快照 */
+  shiftLayerFrom(idx: number, snapshot: Uint8Array, dx: number, dy: number): void {
+    const b = this.allocBytes(snapshot);
+    this.ex.mya_shift_layer_from(this.id, idx, b.ptr, b.len, dx, dy);
+    this.freeBytes(b.ptr, b.len);
   }
 
   transformLayer(idx: number, cx: number, cy: number, sx: number, sy: number, rot: number, tx: number, ty: number): void {

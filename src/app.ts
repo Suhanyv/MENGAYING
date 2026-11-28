@@ -22,6 +22,10 @@ import { WandTool } from "./tools/wand";
 import { TextTool } from "./tools/text";
 import { EyedropperTool } from "./tools/eyedropper";
 import { HandTool, ZoomTool } from "./tools/hand";
+import { MoveTool } from "./tools/move";
+import { BucketTool } from "./tools/bucket";
+import { GradientTool } from "./tools/gradient";
+import { CropTool } from "./tools/crop";
 import { MenuBar, type MenuDef } from "./ui/menubar";
 import { showModal, confirm } from "./ui/modal";
 import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
@@ -38,6 +42,10 @@ const TOOL_CTORS = [
   LassoTool,
   WandTool,
   TextTool,
+  MoveTool,
+  BucketTool,
+  GradientTool,
+  CropTool,
   HandTool,
   ZoomTool,
 ] as const;
@@ -51,6 +59,10 @@ const TOOL_GLYPHS: Record<string, string> = {
   lasso: "L",
   wand: "W",
   text: "T",
+  move: "V",
+  bucket: "G",
+  gradient: "Q",
+  crop: "C",
   hand: "H",
   zoom: "Z",
 };
@@ -64,6 +76,10 @@ const SHORTCUT_TOOLS: Record<string, string> = {
   l: "lasso",
   w: "wand",
   t: "text",
+  v: "move",
+  g: "bucket",
+  q: "gradient",
+  c: "crop",
   h: "hand",
   z: "zoom",
 };
@@ -359,9 +375,9 @@ export class App implements AppLike {
     this.requestRender();
   }
 
-  endStroke(): void {
+  endStroke(label?: string): void {
     this.engine.brushEnd();
-    this.engine.historyCommit(t("tool.brush"));
+    this.engine.historyCommit(label ?? t("tool.brush"));
     this.refresh();
   }
 
@@ -369,6 +385,56 @@ export class App implements AppLike {
     this.engine.brushCancel();
     this.engine.historyCancel();
     this.refresh();
+  }
+
+  engine_getLayerRgba(): Uint8Array {
+    return this.engine.getLayerRgba(this.state.activeLayer);
+  }
+
+  engine_shiftLayer(snapshot: Uint8Array, dx: number, dy: number): void {
+    this.engine.shiftLayerFrom(this.state.activeLayer, snapshot, dx, dy);
+  }
+
+  bucketFillAt(x: number, y: number, contiguous: boolean): void {
+    const [r, g, b] = hexToRgb(this.state.fg);
+    this.commit(t("tool.bucket"), () =>
+      this.engine.bucketFill(this.state.activeLayer, x, y, this.state.wandTolerance, contiguous, packColor(r, g, b)),
+    );
+  }
+
+  gradientApply(a: Vec2, b: Vec2, radial: boolean): void {
+    const [r0, g0, b0] = hexToRgb(this.state.fg);
+    const [r1, g1, b1] = hexToRgb(this.state.bg);
+    this.commit(t("tool.gradient"), () =>
+      this.engine.gradient(
+        this.state.activeLayer,
+        radial ? 1 : 0,
+        a.x,
+        a.y,
+        b.x,
+        b.y,
+        packColor(r0, g0, b0),
+        packColor(r1, g1, b1),
+      ),
+    );
+  }
+
+  cropTo(a: Vec2, b: Vec2): void {
+    const x = Math.max(0, Math.floor(Math.min(a.x, b.x)));
+    const y = Math.max(0, Math.floor(Math.min(a.y, b.y)));
+    const x2 = Math.min(this.docW, Math.ceil(Math.max(a.x, b.x)));
+    const y2 = Math.min(this.docH, Math.ceil(Math.max(a.y, b.y)));
+    const w = x2 - x;
+    const h = y2 - y;
+    if (w < 1 || h < 1) return;
+    this.commit(t("tool.crop"), () => {
+      this.engine.crop(x, y, w, h);
+      const s = this.engine.docSize();
+      this.docW = s.w;
+      this.docH = s.h;
+      this.viewport.setDocSize(s.w, s.h);
+      this.statusSize.textContent = `${s.w} × ${s.h}`;
+    });
   }
 
   applySelShape(kind: 0 | 1, a: Vec2, b: Vec2, mode: number): void {
@@ -650,7 +716,18 @@ export class App implements AppLike {
         entries: [
           { key: "bc", label: t("image.bc"), action: () => this.bcDialog() },
           { key: "hsl", label: t("image.hsl"), action: () => this.hslDialog() },
+          { key: "levels", label: t("image.levels"), action: () => this.levelsDialog() },
+          { key: "curves", label: t("image.curves"), action: () => this.curvesDialog() },
+          "sep",
           { key: "blur", label: t("image.blur"), action: () => this.blurDialog() },
+          { key: "sharpen", label: t("image.sharpen"), action: () => this.sharpenDialog() },
+          "sep",
+          { key: "invert", label: t("image.invert"), action: () => this.invertAction() },
+          { key: "desaturate", label: t("image.desaturate"), action: () => this.desaturateAction() },
+          { key: "threshold", label: t("image.threshold"), action: () => this.thresholdDialog() },
+          { key: "posterize", label: t("image.posterize"), action: () => this.posterizeDialog() },
+          "sep",
+          { key: "canvasSize", label: t("image.canvasSize"), action: () => this.canvasSizeDialog() },
         ],
       },
       {
@@ -783,6 +860,113 @@ export class App implements AppLike {
         this.commit(t("image.blur"), () =>
           this.engine.filterBlur(this.state.activeLayer, Number(v.r)),
         ),
+    });
+  }
+
+  invertAction(): void {
+    this.commit(t("image.invert"), () => this.engine.filterInvert(this.state.activeLayer));
+  }
+
+  desaturateAction(): void {
+    this.commit(t("image.desaturate"), () => this.engine.filterDesaturate(this.state.activeLayer));
+  }
+
+  thresholdDialog(): void {
+    showModal({
+      title: t("image.threshold"),
+      fields: [{ key: "level", label: t("dialog.threshold"), type: "range", value: 128, min: 0, max: 255 }],
+      onSubmit: (v) =>
+        this.commit(t("image.threshold"), () =>
+          this.engine.filterThreshold(this.state.activeLayer, Number(v.level)),
+        ),
+    });
+  }
+
+  posterizeDialog(): void {
+    showModal({
+      title: t("image.posterize"),
+      fields: [{ key: "levels", label: t("dialog.posterize"), type: "number", value: 4, min: 2, max: 32 }],
+      onSubmit: (v) =>
+        this.commit(t("image.posterize"), () =>
+          this.engine.filterPosterize(this.state.activeLayer, Number(v.levels)),
+        ),
+    });
+  }
+
+  levelsDialog(): void {
+    showModal({
+      title: t("image.levels"),
+      fields: [
+        { key: "black", label: t("dialog.blackPoint"), type: "range", value: 0, min: 0, max: 254 },
+        { key: "white", label: t("dialog.whitePoint"), type: "range", value: 255, min: 1, max: 255 },
+        { key: "gamma", label: t("dialog.gamma"), type: "range", value: 1, min: 0.1, max: 5, step: 0.05 },
+      ],
+      onSubmit: (v) =>
+        this.commit(t("image.levels"), () =>
+          this.engine.filterLevels(this.state.activeLayer, Number(v.black), Number(v.white), Number(v.gamma)),
+        ),
+    });
+  }
+
+  curvesDialog(): void {
+    showModal({
+      title: t("image.curves"),
+      fields: [
+        { key: "x1", label: t("dialog.curvePoint1"), type: "range", value: 0.25, min: 0, max: 1, step: 0.01 },
+        { key: "y1", label: t("dialog.curvePoint1Out"), type: "range", value: 0.25, min: 0, max: 1, step: 0.01 },
+        { key: "x2", label: t("dialog.curvePoint2"), type: "range", value: 0.75, min: 0, max: 1, step: 0.01 },
+        { key: "y2", label: t("dialog.curvePoint2Out"), type: "range", value: 0.75, min: 0, max: 1, step: 0.01 },
+      ],
+      onSubmit: (v) =>
+        this.commit(t("image.curves"), () =>
+          this.engine.filterCurves(
+            this.state.activeLayer,
+            Number(v.x1),
+            Number(v.y1),
+            Number(v.x2),
+            Number(v.y2),
+          ),
+        ),
+    });
+  }
+
+  sharpenDialog(): void {
+    showModal({
+      title: t("image.sharpen"),
+      fields: [{ key: "amount", label: t("dialog.amount"), type: "range", value: 0.5, min: 0, max: 1, step: 0.01 }],
+      onSubmit: (v) =>
+        this.commit(t("image.sharpen"), () =>
+          this.engine.filterSharpen(this.state.activeLayer, Number(v.amount)),
+        ),
+    });
+  }
+
+  canvasSizeDialog(): void {
+    showModal({
+      title: t("image.canvasSize"),
+      fields: [
+        { key: "w", label: t("dialog.width"), type: "number", value: this.docW, min: 1, max: 8192 },
+        { key: "h", label: t("dialog.height"), type: "number", value: this.docH, min: 1, max: 8192 },
+        {
+          key: "anchor",
+          label: t("dialog.anchor"),
+          type: "select",
+          value: "4",
+          options: [0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => ({ value: String(i), label: t(`anchor.${i}`) })),
+        },
+      ],
+      onSubmit: (v) => {
+        const w = Math.min(8192, Math.max(1, Number(v.w) || this.docW));
+        const h = Math.min(8192, Math.max(1, Number(v.h) || this.docH));
+        this.commit(t("image.canvasSize"), () => {
+          this.engine.resizeCanvas(w, h, Number(v.anchor) || 4);
+          const s = this.engine.docSize();
+          this.docW = s.w;
+          this.docH = s.h;
+          this.viewport.setDocSize(s.w, s.h);
+          this.statusSize.textContent = `${s.w} × ${s.h}`;
+        });
+      },
     });
   }
 
