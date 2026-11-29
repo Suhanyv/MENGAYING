@@ -139,6 +139,8 @@ struct App {
     // 笔迹
     drawing: bool,
     session: Option<(usize, StrokeSession)>,
+    stroke_snapshot: Option<Raster>,
+    stroke_pts: Vec<BrushPoint>,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -351,6 +353,8 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
+            stroke_snapshot: None,
+            stroke_pts: Vec::new(),
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -515,6 +519,8 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
+            stroke_snapshot: None,
+            stroke_pts: Vec::new(),
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -666,57 +672,59 @@ impl App {
         self.eng.history.cancel();
         self.eng.history.begin_layer(&self.eng.doc, idx);
         let (pr, tx, ty) = self.pen_input();
-        let pt = BrushPoint {
+        self.stroke_snapshot = Some(self.eng.doc.layers[idx].raster.clone());
+        self.stroke_pts = vec![BrushPoint {
             x: doc_pt.x,
             y: doc_pt.y,
             pressure: pr,
             tilt_x: tx,
             tilt_y: ty,
-        };
-        let sess = StrokeSession::begin(self.brush_params(), pt, self.eng.brush_image.clone());
-        self.session = Some((idx, sess));
+        }];
         self.drawing = true;
         self.ink_last = Some(doc_pt);
+        self.redraw_stroke();
     }
 
-    fn stroke_move(&mut self, doc_pt: egui::Pos2) {
-        self.stroke_append(doc_pt);
-        if let Some((idx, _)) = &self.session {
-            let idx = *idx;
-            // 实时合成（拆分缓存：底层⊕活动层⊕上层）
-            self.refresh_split(idx);
-        }
-    }
-
-    /// 仅追加点（批量喂点时最后统一合成）
+    /// 仅追加点（批量喂点时最后统一重画）
     fn stroke_append(&mut self, doc_pt: egui::Pos2) {
         let (pr, tx, ty) = self.pen_input();
-        if let Some((idx, sess)) = &mut self.session {
-            sess.append(
-                &mut self.eng.doc.layers[*idx].raster,
-                None,
-                &[BrushPoint {
-                    x: doc_pt.x,
-                    y: doc_pt.y,
-                    pressure: pr,
-                    tilt_x: tx,
-                    tilt_y: ty,
-                }],
-            );
+        self.stroke_pts.push(BrushPoint {
+            x: doc_pt.x,
+            y: doc_pt.y,
+            pressure: pr,
+            tilt_x: tx,
+            tilt_y: ty,
+        });
+    }
+
+    /// 整笔重画：快照回滚 → 全部点重新走平滑引擎 → 曲线终点即笔尖
+    fn redraw_stroke(&mut self) {
+        let Some(snap) = &self.stroke_snapshot else { return };
+        if self.stroke_pts.is_empty() {
+            return;
         }
+        let idx = self.active_layer;
+        let mut raster = snap.clone();
+        let params = self.brush_params();
+        let img = self.eng.brush_image.clone();
+        let mut sess = StrokeSession::begin(params, self.stroke_pts[0], img);
+        sess.append(&mut raster, None, &self.stroke_pts[1..]);
+        sess.finish(&mut raster, None);
+        self.eng.doc.layers[idx].raster = raster;
+        self.refresh_split(idx);
     }
 
     fn stroke_end(&mut self) {
-        if let Some((idx, mut sess)) = self.session.take() {
-            sess.finish(&mut self.eng.doc.layers[idx].raster, None);
-            if self.eng.history.commit("画笔".to_owned(), &self.eng.doc) {
-                self.dirty = true;
-            }
-            self.refresh_composite();
+        self.redraw_stroke();
+        if self.eng.history.commit("画笔".to_owned(), &self.eng.doc) {
+            self.dirty = true;
         }
+        self.stroke_snapshot = None;
+        self.stroke_pts.clear();
         self.drawing = false;
         self.ink_last = None;
         self.last_change = std::time::Instant::now();
+        self.refresh_composite();
     }
 
     /// 单图层操作（带历史提交）
@@ -969,22 +977,15 @@ impl App {
 
         let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
 
-        // 画笔/橡皮
+        // 画笔/橡皮（整笔重画：笔尖即平滑曲线终点）
         if matches!(self.tool, Tool::Brush | Tool::Eraser) && primary_ok {
-            // 喂点之前的引擎已发出位置（墨线锚点，保证与纹理内容无缝衔接）
-            let emitted_before = self
-                .session
-                .as_ref()
-                .and_then(|(_, s)| s.last_point())
-                .map(|bp| egui::pos2(bp.x, bp.y));
-            let mut frame_pts: Vec<egui::Pos2> = Vec::new();
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(p) = hover {
                     self.stroke_begin(p);
                 }
             }
             if resp.dragged_by(egui::PointerButton::Primary) && self.drawing {
-                // 消息级采样：吃掉本帧内全部指针事件（比每帧 1 点密度更高，延迟更低）
+                // 消息级采样：吃掉本帧内全部指针事件
                 let raw_moves: Vec<egui::Pos2> = ui.input(|i| {
                     i.raw
                         .events
@@ -997,63 +998,21 @@ impl App {
                 });
                 if raw_moves.is_empty() {
                     if let Some(p) = hover {
-                        self.stroke_move(p);
-                        frame_pts.push(p);
+                        self.stroke_append(p);
                     }
                 } else {
                     for p in raw_moves {
                         if let Some(d) = self.view.screen_to_doc(rect, p) {
                             self.stroke_append(d);
-                            frame_pts.push(d);
                         }
                     }
-                    // 批量喂点后统一合成一次
-                    if let Some((idx, _)) = &self.session {
-                        let idx = *idx;
-                        self.refresh_split(idx);
-                    }
                 }
+                // 整笔重画（平滑曲线直达最新采样点）
+                self.redraw_stroke();
                 ui.ctx().request_repaint();
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
                 self.stroke_end();
-            }
-            // 即时墨线：沿本帧全部采样点的圆头折线（与画布纹理无缝衔接，快速曲线不显棱角）
-            if self.drawing {
-                let mut path: Vec<egui::Pos2> = Vec::new();
-                if let Some(p) = emitted_before {
-                    path.push(p);
-                } else if let Some(p) = self.ink_last {
-                    path.push(p);
-                }
-                path.extend(frame_pts.iter().copied());
-                if let Some(p) = hover {
-                    path.push(p);
-                }
-                if path.len() >= 2 {
-                    let w = (self.brush_size * self.view.scale).max(2.0);
-                    let r = w * 0.5;
-                    let bp = self.brush_params();
-                    let col = egui::Color32::from_rgba_unmultiplied(
-                        bp.color.r,
-                        bp.color.g,
-                        bp.color.b,
-                        255,
-                    );
-                    let painter = ui.painter();
-                    // 圆头接点（每点画圆 = 平滑转角）
-                    for pt in &path {
-                        painter.circle_filled(self.view.doc_to_screen(*pt), r, col);
-                    }
-                    for pair in path.windows(2) {
-                        let a = self.view.doc_to_screen(pair[0]);
-                        let b = self.view.doc_to_screen(pair[1]);
-                        painter.line_segment([a, b], egui::Stroke::new(w, col));
-                    }
-                }
-                if let Some(p) = hover {
-                    self.ink_last = Some(p);
-                }
             }
             // 笔刷光标
             if let Some(p) = hover {
