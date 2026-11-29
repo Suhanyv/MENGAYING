@@ -852,6 +852,11 @@ impl App {
 
     fn stroke_begin(&mut self, doc_pt: egui::Pos2) {
         let idx = self.active_layer;
+        // 每笔重建低分辨率底衬缓存（保证与当前图层可见性/内容一致）
+        self.stroke_base = None;
+        self.stroke_above = None;
+        self.stroke_out = None;
+        self.stroke_idx = usize::MAX;
         self.stroke_pts_total = 1;
         self.eng.history.cancel();
         self.eng.history.begin_layer(&self.eng.doc, idx);
