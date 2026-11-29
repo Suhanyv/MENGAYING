@@ -40,7 +40,8 @@ impl TextRenderer {
         for line in text.lines() {
             let mut pen_x = 0.0f32;
             for ch in line.chars() {
-                let g = scaled.scaled_glyph(ch);
+                let mut g = scaled.scaled_glyph(ch);
+                g.position = ab_glyph::point(pen_x, pen_y);
                 let adv = scaled.h_advance(g.id);
                 if let Some(og) = scaled.outline_glyph(g.clone()) {
                     glyphs.push((g, og.px_bounds()));
