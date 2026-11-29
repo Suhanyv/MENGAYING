@@ -9,6 +9,7 @@ mod pen;
 mod text;
 mod theme;
 mod wintab;
+mod hidcap;
 
 use eframe::egui;
 use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
@@ -139,7 +140,7 @@ struct App {
     // 笔迹
     drawing: bool,
     session: Option<(usize, StrokeSession)>,
-    stroke_bbox: Option<[i32; 4]>,
+    stroke_delta: Option<[i32; 4]>,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -465,7 +466,7 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
-            stroke_bbox: None,
+            stroke_delta: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -649,7 +650,7 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
-            stroke_bbox: None,
+            stroke_delta: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -821,18 +822,18 @@ impl App {
         self.session = Some((idx, sess));
         self.drawing = true;
         self.ink_last = Some(doc_pt);
-        self.stroke_bbox = None;
-        self.grow_bbox(doc_pt.x, doc_pt.y);
+        self.stroke_delta = None;
+        self.grow_delta(doc_pt.x, doc_pt.y);
         // 确保拆分缓存（首笔构建一次，跨笔复用）
         self.ensure_split_cache(idx);
         // 立即显示起点
-        if let Some(bbox) = self.stroke_bbox {
-            self.refresh_split_region(idx, bbox);
+        if let Some(delta) = self.stroke_delta.take() {
+            self.refresh_split_region(idx, delta);
         }
     }
 
-    /// 笔迹脏矩形（含倾斜椭圆/自定义笔触最大半径余量）
-    fn grow_bbox(&mut self, x: f32, y: f32) {
+    /// 新增脏区（自上次上传以来，含倾斜椭圆/自定义笔触最大半径余量）
+    fn grow_delta(&mut self, x: f32, y: f32) {
         let img_max = self
             .eng
             .brush_image
@@ -841,14 +842,14 @@ impl App {
             .unwrap_or(0.0);
         let m = (self.brush_size * 1.35).max(img_max * 0.8) + 8.0;
         let b = [x - m, y - m, x + m, y + m];
-        match &mut self.stroke_bbox {
+        match &mut self.stroke_delta {
             Some(cur) => {
                 cur[0] = cur[0].min(b[0] as i32);
                 cur[1] = cur[1].min(b[1] as i32);
                 cur[2] = cur[2].max(b[2] as i32);
                 cur[3] = cur[3].max(b[3] as i32);
             }
-            None => self.stroke_bbox = Some([b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]),
+            None => self.stroke_delta = Some([b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]),
         }
     }
 
@@ -868,7 +869,7 @@ impl App {
                 }],
             );
         }
-        self.grow_bbox(doc_pt.x, doc_pt.y);
+        self.grow_delta(doc_pt.x, doc_pt.y);
     }
 
     /// 笔画期间：只合成脏区域（base/above 用拆分缓存，活动层区域叠加）+ 局部上传
@@ -950,7 +951,7 @@ impl App {
         }
         self.drawing = false;
         self.ink_last = None;
-        self.stroke_bbox = None;
+        self.stroke_delta = None;
         self.last_change = std::time::Instant::now();
         // 最终全量显示（保留拆分缓存供下一笔复用）
         self.eng.refresh_composite();
@@ -1171,10 +1172,12 @@ impl App {
                         }
                     }
                 }
-                // 实时合成（只算脏区域）+ 局部上传 + 覆盖绘制
-                if let (Some((idx, _)), Some(bbox)) = (&self.session, self.stroke_bbox) {
+                // 实时合成（只算新增脏区）+ 局部上传 + 覆盖绘制
+                if let Some((idx, _)) = &self.session {
                     let idx = *idx;
-                    self.refresh_split_region(idx, bbox);
+                    if let Some(delta) = self.stroke_delta.take() {
+                        self.refresh_split_region(idx, delta);
+                    }
                 }
                 if let Some(t) = &self.tex {
                     let (dw, dh) = (self.eng.doc.w as f32, self.eng.doc.h as f32);

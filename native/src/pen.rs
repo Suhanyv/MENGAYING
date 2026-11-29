@@ -84,6 +84,10 @@ unsafe extern "system" fn pen_subclass(
         if msg == crate::wintab::WT_PACKET {
             crate::wintab::handle_packet(l, w);
         }
+        // HID 原始输入（抓包反解析用）
+        if msg == 0x00FF {
+            crate::hidcap::handle_msg(l);
+        }
         if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
             PTR_MSGS.fetch_add(1, Ordering::Relaxed);
             let pid = w as u32;
@@ -185,6 +189,8 @@ pub fn install() {
             // 笔类 WM_POINTER 在 PMv2 感知窗口上会自动送达，无需注册。
             // WinTab 协议回退（国产数位板驱动）
             crate::wintab::install(hwnd);
+            // HID 原始输入抓包（反解析压感）
+            crate::hidcap::install(hwnd);
         }
     }
 }
