@@ -34,6 +34,13 @@ import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
 import { NavigatorPanel } from "./ui/navigator";
 import { ThemePanel } from "./ui/themepanel";
 import { applyTheme, DEFAULT_THEME, type ThemeDef } from "./theme";
+import {
+  SHORTCUT_ACTIONS,
+  formatBinding,
+  matchBinding,
+  bindingEquals,
+  type Binding,
+} from "./shortcuts";
 import { ApiPanel } from "./api/panel";
 import { t, setLang, type Lang } from "./i18n";
 import { isTauri, b64ToBytes, bytesToB64, clipboardWriteImage, clipboardReadImage } from "./util";
@@ -79,23 +86,8 @@ const TOOL_GLYPHS: Record<string, string> = {
   zoom: "Z",
 };
 
-const SHORTCUT_TOOLS: Record<string, string> = {
-  b: "brush",
-  e: "eraser",
-  i: "eyedropper",
-  m: "rectSel",
-  o: "ellipseSel",
-  l: "lasso",
-  w: "wand",
-  t: "text",
-  v: "move",
-  g: "bucket",
-  q: "gradient",
-  c: "crop",
-  u: "shape",
-  h: "hand",
-  z: "zoom",
-};
+const SHORTCUT_TOOLS_PLACEHOLDER = null;
+void SHORTCUT_TOOLS_PLACEHOLDER;
 
 export class App implements AppLike {
   engine: Engine;
@@ -121,6 +113,7 @@ export class App implements AppLike {
     panels: ["nav", "theme", "color", "brush", "layers", "history", "api"] as string[],
     panelCollapsed: {} as Record<string, boolean>,
     rightWidth: 272,
+    shortcuts: {} as Record<string, Binding>,
   };
 
   private transformState: {
@@ -213,6 +206,7 @@ export class App implements AppLike {
     void this.loadTheme();
     void this.loadPanels();
     void this.loadCustomBrush();
+    void this.loadShortcuts();
     void this.restoreAutosavePrompt();
     this.installErrorLogger();
   }
@@ -1151,6 +1145,131 @@ export class App implements AppLike {
     this.saveTheme({ ...DEFAULT_THEME });
   }
 
+  // ================= 快捷键 =================
+
+  private async loadShortcuts(): Promise<void> {
+    const s = await this.readAppSettings();
+    if (s.shortcuts && typeof s.shortcuts === "object") {
+      const map = s.shortcuts as Record<string, Binding>;
+      for (const [id, b] of Object.entries(map)) {
+        if (b && typeof b.key === "string") {
+          this.state.shortcuts[id] = {
+            ctrl: Boolean(b.ctrl),
+            alt: Boolean(b.alt),
+            shift: Boolean(b.shift),
+            key: b.key,
+          };
+        }
+      }
+    }
+  }
+
+  private async saveShortcuts(): Promise<void> {
+    const s = await this.readAppSettings();
+    s.shortcuts = this.state.shortcuts;
+    await this.writeAppSettings(s);
+  }
+
+  /** 自定义快捷键对话框 */
+  showShortcutSettings(): void {
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    const box = document.createElement("div");
+    box.className = "modal help-modal";
+    const h = document.createElement("h3");
+    h.className = "modal-title";
+    h.textContent = t("help.customShortcuts");
+    const grid = document.createElement("div");
+    grid.className = "help-grid sc-grid";
+    let capturing: string | null = null;
+
+    const renderRows = () => {
+      grid.innerHTML = "";
+      for (const act of SHORTCUT_ACTIONS) {
+        const lab = document.createElement("span");
+        lab.textContent = tl(act.labelKey);
+        const btn = document.createElement("button");
+        btn.className = "sc-key";
+        const cur = this.state.shortcuts[act.id] ?? act.default;
+        btn.textContent = capturing === act.id ? t("sc.pressKey") : formatBinding(cur);
+        btn.classList.toggle("capturing", capturing === act.id);
+        if (capturing === act.id) {
+          // 已进入捕捉模式
+        } else {
+          btn.addEventListener("click", () => {
+            capturing = act.id;
+            renderRows();
+          });
+        }
+        grid.append(lab, btn);
+      }
+    };
+    renderRows();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (!capturing) return;
+      const key = e.key.toLowerCase();
+      if (key === "escape") {
+        capturing = null;
+        renderRows();
+        return;
+      }
+      if (key === "control" || key === "shift" || key === "alt" || key === "meta") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const b: Binding = {
+        ctrl: e.ctrlKey || e.metaKey,
+        alt: e.altKey,
+        shift: e.shiftKey,
+        key,
+      };
+      // 冲突检测
+      for (const other of SHORTCUT_ACTIONS) {
+        if (other.id === capturing) continue;
+        const ob = this.state.shortcuts[other.id] ?? other.default;
+        if (bindingEquals(ob, b)) {
+          this.toast(t("sc.conflict", { x: tl(other.labelKey) }));
+          delete this.state.shortcuts[other.id];
+        }
+      }
+      this.state.shortcuts[capturing] = b;
+      void this.saveShortcuts();
+      capturing = null;
+      renderRows();
+    };
+
+    const close = () => {
+      mask.remove();
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDown);
+    };
+    const onDown = (e: MouseEvent) => {
+      if (e.target === mask) close();
+    };
+
+    const btns = document.createElement("div");
+    btns.className = "modal-buttons";
+    const reset = document.createElement("button");
+    reset.textContent = t("sc.reset");
+    reset.addEventListener("click", () => {
+      this.state.shortcuts = {};
+      void this.saveShortcuts();
+      renderRows();
+    });
+    const done = document.createElement("button");
+    done.className = "primary";
+    done.textContent = t("dialog.ok");
+    done.addEventListener("click", close);
+    btns.append(reset, done);
+
+    box.append(h, grid, btns);
+    mask.appendChild(box);
+    mask.addEventListener("mousedown", onDown);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(mask);
+  }
+
   private async pushRecent(path: string): Promise<void> {
     if (!path || path.startsWith("browser:")) return;
     const list = [path, ...this.state.recentPaths.filter((p) => p !== path)].slice(0, 10);
@@ -1443,7 +1562,12 @@ export class App implements AppLike {
       {
         id: "help",
         label: t("menu.help"),
-        entries: [{ key: "about", label: t("help.about"), action: () => this.about() }],
+        entries: [
+          { key: "shortcuts", label: t("help.shortcuts"), shortcut: "F1", action: () => this.showShortcutHelp() },
+          { key: "customShortcuts", label: t("help.customShortcuts"), action: () => this.showShortcutSettings() },
+          "sep",
+          { key: "about", label: t("help.about"), action: () => this.about() },
+        ],
       },
     ];
   }
@@ -1792,21 +1916,6 @@ export class App implements AppLike {
   }
 
   showShortcutHelp(): void {
-    const rows: [string, string][] = [
-      ["tool.brush", "B"], ["tool.eraser", "E"], ["tool.eyedropper", "I"],
-      ["tool.rectSel", "M"], ["tool.ellipseSel", "O"], ["tool.lasso", "L"],
-      ["tool.wand", "W"], ["tool.text", "T"], ["tool.move", "V"],
-      ["tool.bucket", "G"], ["tool.gradient", "Q"], ["tool.crop", "C"],
-      ["tool.hand", "H"], ["tool.zoom", "Z"], ["tool.shape", "U"],
-      ["edit.undo", "Ctrl+Z"], ["edit.redo", "Ctrl+Y"],
-      ["edit.cut", "Ctrl+X"], ["edit.copy", "Ctrl+C"], ["edit.paste", "Ctrl+V"],
-      ["edit.freeTransform", "Ctrl+T"], ["edit.clearSel", "Delete"],
-      ["select.all", "Ctrl+A"], ["select.none", "Ctrl+D"], ["select.invert", "Ctrl+Shift+I"],
-      ["file.new", "Ctrl+N"], ["file.open", "Ctrl+O"],
-      ["file.saveProject", "Ctrl+S"], ["file.exportPng", "Ctrl+E"],
-      ["view.fit", "Ctrl+0"], ["view.actual", "Ctrl+1"],
-      ["help.shortcuts", "F1"],
-    ];
     const mask = document.createElement("div");
     mask.className = "modal-mask";
     const box = document.createElement("div");
@@ -1816,15 +1925,18 @@ export class App implements AppLike {
     h.textContent = t("help.shortcuts");
     const grid = document.createElement("div");
     grid.className = "help-grid";
-    for (const [key, sc] of rows) {
+    for (const act of SHORTCUT_ACTIONS) {
       const lab = document.createElement("span");
-      lab.textContent = t(key).replace(/\s*\(.\)$/, "");
+      lab.textContent = tl(act.labelKey);
       const k = document.createElement("span");
       k.className = "help-key";
-      k.textContent = sc;
+      k.textContent = formatBinding(this.state.shortcuts[act.id] ?? act.default);
       grid.append(lab, k);
     }
-    box.append(h, grid);
+    const hint = document.createElement("p");
+    hint.className = "modal-text";
+    hint.textContent = t("sc.hint");
+    box.append(h, grid, hint);
     mask.appendChild(box);
     const close = () => mask.remove();
     mask.addEventListener("mousedown", (e) => {
@@ -2580,10 +2692,8 @@ export class App implements AppLike {
         return;
       }
       if (this.activeTool.onKeyDown(e)) return;
-      const k = e.key.toLowerCase();
-      const ctrl = e.ctrlKey || e.metaKey;
-      // 空格 = 临时抓手
-      if (e.code === "Space" && !ctrl && !e.altKey) {
+      // 空格 = 临时抓手（固定，不参与自定义）
+      if (e.code === "Space" && !e.ctrlKey && !e.altKey) {
         if (!this.spaceHeld) {
           this.spaceHeld = true;
           this.overlayCanvas.style.cursor = "grab";
@@ -2591,12 +2701,8 @@ export class App implements AppLike {
         e.preventDefault();
         return;
       }
-      if (k === "f1" || (!ctrl && k === "?")) {
-        e.preventDefault();
-        this.showShortcutHelp();
-        return;
-      }
       if (this.transformState) {
+        const k = e.key.toLowerCase();
         if (k === "enter") {
           e.preventDefault();
           this.commitTransform();
@@ -2605,115 +2711,20 @@ export class App implements AppLike {
         }
         return;
       }
-      if (ctrl && k === "t") {
+      // 帮助备用键：?
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key === "?") {
         e.preventDefault();
-        this.startTransform();
+        this.showShortcutHelp();
         return;
       }
-      if (ctrl && k === "c") {
-        e.preventDefault();
-        void this.copyAction();
-        return;
-      }
-      if (ctrl && k === "v") {
-        e.preventDefault();
-        void this.pasteAction();
-        return;
-      }
-      if (ctrl && k === "x") {
-        e.preventDefault();
-        void this.cutAction();
-        return;
-      }
-      if (ctrl && k === "z" && !e.shiftKey) {
-        e.preventDefault();
-        this.undo();
-        return;
-      }
-      if (ctrl && (k === "y" || (k === "z" && e.shiftKey))) {
-        e.preventDefault();
-        this.redo();
-        return;
-      }
-      if (ctrl && k === "a") {
-        e.preventDefault();
-        this.selectAll();
-        return;
-      }
-      if (ctrl && k === "d") {
-        e.preventDefault();
-        this.selectNone();
-        return;
-      }
-      if (ctrl && e.shiftKey && k === "i") {
-        e.preventDefault();
-        this.selectInvert();
-        return;
-      }
-      if (ctrl && k === "n") {
-        e.preventDefault();
-        this.newDocumentDialog();
-        return;
-      }
-      if (ctrl && k === "o") {
-        e.preventDefault();
-        void this.openImageAction();
-        return;
-      }
-      if (ctrl && k === "s") {
-        e.preventDefault();
-        void this.saveProjectAction(e.shiftKey);
-        return;
-      }
-      if (ctrl && k === "e") {
-        e.preventDefault();
-        void this.exportAction("png");
-        return;
-      }
-      if (ctrl && k === "0") {
-        e.preventDefault();
-        this.viewport.fit();
-        return;
-      }
-      if (ctrl && k === "1") {
-        e.preventDefault();
-        this.zoomActual();
-        return;
-      }
-      if (k === "delete" || k === "backspace") {
-        this.clearSelectionContent();
-        return;
-      }
-      if (k === "+" || k === "=") {
-        this.zoomCenter(1.25);
-        return;
-      }
-      if (k === "-") {
-        this.zoomCenter(0.8);
-        return;
-      }
-      if (k === "[") {
-        this.state.brushSize = Math.max(1, this.state.brushSize - 2);
-        this.refreshBrushUI();
-        return;
-      }
-      if (k === "]") {
-        this.state.brushSize = Math.min(500, this.state.brushSize + 2);
-        this.refreshBrushUI();
-        return;
-      }
-      const toolId = SHORTCUT_TOOLS[k];
-      if (toolId && !ctrl && !e.altKey) {
-        if (toolId === "shape" && this.activeTool.id === "shape") {
-          // 再次按 U：切换形状类型
-          const order: (0 | 1 | 2)[] = [1, 2, 0];
-          const cur = order.indexOf(this.state.shapeKind);
-          this.state.shapeKind = order[(cur + 1) % order.length];
-          const names = ["shape.line", "shape.rect", "shape.ellipse"];
-          this.toast(tl("tool.shape") + "： " + t(names[this.state.shapeKind]));
+      // 自定义快捷键匹配（按声明顺序）
+      for (const act of SHORTCUT_ACTIONS) {
+        const b = this.state.shortcuts[act.id] ?? act.default;
+        if (matchBinding(b, e)) {
+          e.preventDefault();
+          this.handleShortcutAction(act.id);
           return;
         }
-        this.setTool(toolId);
       }
     });
     window.addEventListener("keyup", (e) => {
@@ -2724,5 +2735,93 @@ export class App implements AppLike {
         }
       }
     });
+  }
+
+  /** 执行快捷键动作 */
+  private handleShortcutAction(id: string): void {
+    switch (id) {
+      case "undo":
+        this.undo();
+        return;
+      case "redo":
+        this.redo();
+        return;
+      case "cut":
+        void this.cutAction();
+        return;
+      case "copy":
+        void this.copyAction();
+        return;
+      case "paste":
+        void this.pasteAction();
+        return;
+      case "freeTransform":
+        this.startTransform();
+        return;
+      case "selectAll":
+        this.selectAll();
+        return;
+      case "selectNone":
+        this.selectNone();
+        return;
+      case "selectInvert":
+        this.selectInvert();
+        return;
+      case "clearSel":
+        this.clearSelectionContent();
+        return;
+      case "newDoc":
+        this.newDocumentDialog();
+        return;
+      case "open":
+        void this.openImageAction();
+        return;
+      case "save":
+        void this.saveProjectAction(false);
+        return;
+      case "saveAs":
+        void this.saveProjectAction(true);
+        return;
+      case "exportPng":
+        void this.exportAction("png");
+        return;
+      case "fit":
+        this.viewport.fit();
+        return;
+      case "actual":
+        this.zoomActual();
+        return;
+      case "zoomIn":
+        this.zoomCenter(1.25);
+        return;
+      case "zoomOut":
+        this.zoomCenter(0.8);
+        return;
+      case "brushSizeUp":
+        this.state.brushSize = Math.min(500, this.state.brushSize + 2);
+        this.refreshBrushUI();
+        return;
+      case "brushSizeDown":
+        this.state.brushSize = Math.max(1, this.state.brushSize - 2);
+        this.refreshBrushUI();
+        return;
+      case "help":
+        this.showShortcutHelp();
+        return;
+      default:
+        if (id.startsWith("tool.")) {
+          const toolId = id.slice(5);
+          if (toolId === "shape" && this.activeTool.id === "shape") {
+            // 再次按 U：切换形状类型
+            const order: (0 | 1 | 2)[] = [1, 2, 0];
+            const cur = order.indexOf(this.state.shapeKind);
+            this.state.shapeKind = order[(cur + 1) % order.length];
+            const names = ["shape.line", "shape.rect", "shape.ellipse"];
+            this.toast(tl("tool.shape") + "： " + t(names[this.state.shapeKind]));
+            return;
+          }
+          this.setTool(toolId);
+        }
+    }
   }
 }

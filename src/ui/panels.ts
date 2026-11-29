@@ -594,14 +594,22 @@ export class ColorPanel {
       this.render();
     };
     this.svCanvas.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "mouse") e.preventDefault();
       dragging.active = true;
       this.svCanvas.setPointerCapture(e.pointerId);
       setFromSV(e);
     });
     this.svCanvas.addEventListener("pointermove", (e) => {
-      if (dragging.active) setFromSV(e);
+      if (!dragging.active) return;
+      // 兜底：笔/触摸已抬起但没收到 pointerup → 立即停止
+      if (e.pointerType !== "mouse" && e.buttons === 0) {
+        dragging.active = false;
+        return;
+      }
+      setFromSV(e);
     });
     this.svCanvas.addEventListener("pointerup", () => (dragging.active = false));
+    this.svCanvas.addEventListener("pointercancel", () => (dragging.active = false));
 
     this.hue.addEventListener("input", () => {
       const { s, v } = hexToHsv(this.app.state.fg);

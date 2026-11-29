@@ -2,8 +2,10 @@
 //!
 //! 两种快照：
 //! - Full：全文档快照（结构操作：增删图层/裁剪/画布调整等）
-//! - Layer：单图层增量（元数据 + 该层像素 RLE），画笔/滤镜/属性修改用，
-//!   大文档下比全量快 10 倍以上
+//! - Layer：单图层 XOR 差分（before ⊕ after，RLE 压缩）+ 元数据；
+//!   画笔等单层操作只存差异（笔迹区域通常仅几 KB），大文档下内存占用极小。
+//!   XOR 对称 → 撤销与重做共用同一条目。
+//! - 全栈字节数超限时自动淘汰最旧条目。
 
 use serde::{Deserialize, Serialize};
 
@@ -101,17 +103,33 @@ impl DocMeta {
     }
 }
 
+#[derive(Clone)]
 enum EntryKind {
     Full { before: Vec<u8>, after: Vec<u8> },
     Layer {
         layer: usize,
         meta_before: Vec<u8>,
         meta_after: Vec<u8>,
-        rle_before: Vec<u8>,
-        rle_after: Vec<u8>,
+        /// before ⊕ after 的 RLE（对称：两次 XOR 往返）
+        diff_rle: Vec<u8>,
     },
 }
 
+impl EntryKind {
+    fn bytes(&self) -> usize {
+        match self {
+            EntryKind::Full { before, after } => before.len() + after.len(),
+            EntryKind::Layer {
+                meta_before,
+                meta_after,
+                diff_rle,
+                ..
+            } => meta_before.len() + meta_after.len() + diff_rle.len(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Entry {
     pub label: String,
     kind: EntryKind,
@@ -128,6 +146,8 @@ pub struct History {
     pub redo: Vec<Entry>,
     pending: Pending,
     pub max_steps: usize,
+    max_bytes: usize,
+    total_bytes: usize,
 }
 
 impl History {
@@ -137,6 +157,8 @@ impl History {
             redo: Vec::new(),
             pending: Pending::None,
             max_steps: max_steps.max(1),
+            max_bytes: 192 * 1024 * 1024,
+            total_bytes: 0,
         }
     }
 
@@ -182,23 +204,37 @@ impl History {
                 meta: meta_before,
                 rle: rle_before,
             } => {
-                let meta_after = DocMeta::from_doc(doc).to_bytes();
-                let rle_after = if layer < doc.layers.len() {
-                    doc.layers[layer].raster.encode_rle()
-                } else {
-                    Vec::new()
-                };
-                if meta_before == meta_after && rle_before == rle_after {
+                if layer >= doc.layers.len() {
                     return false;
                 }
+                let meta_after = DocMeta::from_doc(doc).to_bytes();
+                let Some(before_px) = Raster::decode_rle(&rle_before) else {
+                    return false;
+                };
+                let after_raw = &doc.layers[layer].raster.px;
+                if before_px.px.len() != after_raw.len() {
+                    return false;
+                }
+                let mut diff = vec![0u8; after_raw.len()];
+                for i in 0..after_raw.len() {
+                    diff[i] = before_px.px[i] ^ after_raw[i];
+                }
+                if meta_before == meta_after && !diff.iter().any(|&b| b != 0) {
+                    return false;
+                }
+                let diff_raster = Raster {
+                    w: before_px.w,
+                    h: before_px.h,
+                    px: diff,
+                };
+                let diff_rle = diff_raster.encode_rle();
                 self.push(Entry {
                     label,
                     kind: EntryKind::Layer {
                         layer,
                         meta_before,
                         meta_after,
-                        rle_before,
-                        rle_after,
+                        diff_rle,
                     },
                 });
                 true
@@ -208,8 +244,15 @@ impl History {
     }
 
     fn push(&mut self, e: Entry) {
+        self.total_bytes += e.kind.bytes();
         self.undo.push(e);
         if self.undo.len() > self.max_steps {
+            self.total_bytes -= self.undo[0].kind.bytes();
+            self.undo.remove(0);
+        }
+        // 内存上限：淘汰最旧
+        while self.total_bytes > self.max_bytes && !self.undo.is_empty() {
+            self.total_bytes -= self.undo[0].kind.bytes();
             self.undo.remove(0);
         }
         self.redo.clear();
@@ -245,13 +288,13 @@ impl History {
         let Some(e) = self.undo.pop() else {
             return false;
         };
-        let now = Entry::capture_now(doc, &e);
+        self.total_bytes -= e.kind.bytes();
         if e.apply_before(doc) {
-            self.redo.push(Entry {
-                label: e.label,
-                kind: now,
-            });
+            // XOR 对称：同一条目直接入重做栈
+            self.total_bytes += e.kind.bytes();
+            self.redo.push(e);
             if self.redo.len() > self.max_steps {
+                self.total_bytes -= self.redo[0].kind.bytes();
                 self.redo.remove(0);
             }
             true
@@ -264,13 +307,12 @@ impl History {
         let Some(e) = self.redo.pop() else {
             return false;
         };
-        let now = Entry::capture_now(doc, &e);
+        self.total_bytes -= e.kind.bytes();
         if e.apply_after(doc) {
-            self.undo.push(Entry {
-                label: e.label,
-                kind: now,
-            });
+            self.total_bytes += e.kind.bytes();
+            self.undo.push(e);
             if self.undo.len() > self.max_steps {
+                self.total_bytes -= self.undo[0].kind.bytes();
                 self.undo.remove(0);
             }
             true
@@ -311,33 +353,26 @@ impl History {
         self.undo.clear();
         self.redo.clear();
         self.pending = Pending::None;
+        self.total_bytes = 0;
     }
 }
 
 impl Entry {
-    /// 以当前文档状态生成与 e 同类的"现在"快照（用于压入对侧栈）
-    fn capture_now(doc: &Document, e: &Entry) -> EntryKind {
-        match &e.kind {
-            EntryKind::Full { .. } => EntryKind::Full {
-                before: doc.to_bytes(),
-                after: doc.to_bytes(),
-            },
-            EntryKind::Layer { layer, .. } => EntryKind::Layer {
-                layer: *layer,
-                meta_before: DocMeta::from_doc(doc).to_bytes(),
-                meta_after: DocMeta::from_doc(doc).to_bytes(),
-                rle_before: doc
-                    .layers
-                    .get(*layer)
-                    .map(|l| l.raster.encode_rle())
-                    .unwrap_or_default(),
-                rle_after: doc
-                    .layers
-                    .get(*layer)
-                    .map(|l| l.raster.encode_rle())
-                    .unwrap_or_default(),
-            },
+    fn apply_diff(doc: &mut Document, layer: usize, diff_rle: &[u8]) -> bool {
+        if layer >= doc.layers.len() {
+            return false;
         }
+        let Some(diff) = Raster::decode_rle(diff_rle) else {
+            return false;
+        };
+        let px = &mut doc.layers[layer].raster.px;
+        if px.len() != diff.px.len() {
+            return false;
+        }
+        for i in 0..px.len() {
+            px[i] ^= diff.px[i];
+        }
+        true
     }
 
     fn apply_before(&self, doc: &mut Document) -> bool {
@@ -353,19 +388,13 @@ impl Entry {
             EntryKind::Layer {
                 layer,
                 meta_before,
-                rle_before,
+                diff_rle,
                 ..
             } => {
                 if let Some(m) = DocMeta::from_bytes(meta_before) {
                     m.apply(doc);
                 }
-                if *layer < doc.layers.len() {
-                    if let Some(r) = Raster::decode_rle(rle_before) {
-                        doc.layers[*layer].raster = r;
-                        return true;
-                    }
-                }
-                false
+                Self::apply_diff(doc, *layer, diff_rle)
             }
         }
     }
@@ -383,19 +412,13 @@ impl Entry {
             EntryKind::Layer {
                 layer,
                 meta_after,
-                rle_after,
+                diff_rle,
                 ..
             } => {
                 if let Some(m) = DocMeta::from_bytes(meta_after) {
                     m.apply(doc);
                 }
-                if *layer < doc.layers.len() {
-                    if let Some(r) = Raster::decode_rle(rle_after) {
-                        doc.layers[*layer].raster = r;
-                        return true;
-                    }
-                }
-                false
+                Self::apply_diff(doc, *layer, diff_rle)
             }
         }
     }
