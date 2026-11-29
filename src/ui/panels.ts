@@ -147,7 +147,7 @@ export class LayersPanel {
       eye.title = t("layers.visible");
       eye.addEventListener("click", (e) => {
         e.stopPropagation();
-        this.app.commit(t("layers.visible"), () => eng.setLayerVisible(i, !eng.layerVisible(i)));
+        this.app.commitLayer(t("layers.visible"), () => eng.setLayerVisible(i, !eng.layerVisible(i)));
       });
 
       const cv = document.createElement("canvas");
@@ -183,7 +183,7 @@ export class LayersPanel {
       let opCommitted = false;
       op.addEventListener("pointerdown", () => {
         opCommitted = false;
-        eng.historyBegin();
+        eng.historyBeginLayer(i);
       });
       op.addEventListener("input", () => {
         eng.setLayerOpacity(i, Number(op.value) / 100);
@@ -209,7 +209,7 @@ export class LayersPanel {
       let blendCommitted = false;
       blend.addEventListener("pointerdown", () => {
         blendCommitted = false;
-        eng.historyBegin();
+        eng.historyBeginLayer(i);
       });
       blend.addEventListener("change", () => {
         blendCommitted = true;

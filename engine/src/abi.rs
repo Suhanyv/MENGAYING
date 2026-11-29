@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 use crate::brush::{self, BrushParams, BrushPoint};
 use crate::codec;
+use crate::composite;
 use crate::document::{text_meta_json, Document};
 use crate::fill;
 use crate::filters;
@@ -24,6 +25,26 @@ use crate::selection::{self, SelMode};
 use crate::transform;
 use crate::types::{BlendMode, Rgba};
 use crate::Engine;
+
+/// 文档内容变化 → 版本号 +1，复合缓存失效
+fn bump(eng: &mut Engine) {
+    eng.doc_version = eng.doc_version.wrapping_add(1);
+    eng.comp_cache = None;
+}
+
+/// 确保复合拆分缓存有效（笔迹开始前调用，一次性成本）
+fn ensure_comp_cache(eng: &mut Engine, idx: u32) {
+    let ok = match &eng.comp_cache {
+        Some((v, i, _, _)) => *v == eng.doc_version && *i == idx,
+        None => false,
+    };
+    if !ok {
+        let idx = (idx as usize).min(eng.doc.layers.len().saturating_sub(1));
+        let base = eng.doc.composite_range(0, idx);
+        let above = eng.doc.composite_range(idx + 1, eng.doc.layers.len());
+        eng.comp_cache = Some((eng.doc_version, idx as u32, base, above));
+    }
+}
 
 // ================= 引擎注册表 =================
 
@@ -224,6 +245,7 @@ pub extern "C" fn mya_layer_count(e: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_add_layer(e: u32, name_ptr: u32, name_len: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let name = read_str(name_ptr, name_len);
         let name = if name.is_empty() {
             format!("图层 {}", eng.doc.layers.len() + 1)
@@ -255,6 +277,7 @@ pub extern "C" fn mya_add_text_layer(
     h: u32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let meta = TextMeta {
             text: read_str(text_ptr, text_len),
             font_family: read_str(family_ptr, family_len),
@@ -303,6 +326,7 @@ pub extern "C" fn mya_update_text_layer(
     h: u32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let meta = TextMeta {
             text: read_str(text_ptr, text_len),
             font_family: read_str(family_ptr, family_len),
@@ -329,6 +353,7 @@ pub extern "C" fn mya_update_text_layer(
 #[no_mangle]
 pub extern "C" fn mya_delete_layer(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if eng.doc.delete_layer(idx as usize) {
             1
         } else {
@@ -341,6 +366,7 @@ pub extern "C" fn mya_delete_layer(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_move_layer(e: u32, from: u32, to: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if eng.doc.move_layer(from as usize, to as usize) {
             1
         } else {
@@ -352,13 +378,17 @@ pub extern "C" fn mya_move_layer(e: u32, from: u32, to: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn mya_duplicate_layer(e: u32, idx: u32) -> u32 {
-    with_engine(e, |eng| eng.doc.duplicate_layer(idx as usize).map(|i| i as u32).unwrap_or(u32::MAX))
-        .unwrap_or(u32::MAX)
+    with_engine(e, |eng| {
+        bump(eng);
+        eng.doc.duplicate_layer(idx as usize).map(|i| i as u32).unwrap_or(u32::MAX)
+    })
+    .unwrap_or(u32::MAX)
 }
 
 #[no_mangle]
 pub extern "C" fn mya_merge_down(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if eng.doc.merge_down(idx as usize) {
             1
         } else {
@@ -371,6 +401,7 @@ pub extern "C" fn mya_merge_down(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_flatten(e: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         eng.doc.flatten();
         1
     })
@@ -392,6 +423,7 @@ pub extern "C" fn mya_layer_visible(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_set_layer_visible(e: u32, idx: u32, v: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             l.visible = v != 0;
             1
@@ -417,6 +449,7 @@ pub extern "C" fn mya_layer_opacity(e: u32, idx: u32) -> f32 {
 #[no_mangle]
 pub extern "C" fn mya_set_layer_opacity(e: u32, idx: u32, o: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             l.opacity = o.clamp(0.0, 1.0);
             1
@@ -442,6 +475,7 @@ pub extern "C" fn mya_layer_blend(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_set_layer_blend(e: u32, idx: u32, b: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             l.blend = BlendMode::from_u8(b as u8);
             1
@@ -542,6 +576,7 @@ pub extern "C" fn mya_set_layer_rgba(e: u32, idx: u32, ptr: u32, len: u32) -> u3
             let bytes = unsafe { slice_at(ptr, len) };
             if bytes.len() == l.raster.px.len() {
                 l.raster.px.copy_from_slice(bytes);
+                bump(eng);
                 1
             } else {
                 0
@@ -556,6 +591,7 @@ pub extern "C" fn mya_set_layer_rgba(e: u32, idx: u32, ptr: u32, len: u32) -> u3
 #[no_mangle]
 pub extern "C" fn mya_clear_layer(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if eng.doc.clear_layer(idx as usize) {
             1
         } else {
@@ -584,8 +620,32 @@ pub extern "C" fn mya_layer_thumbnail(e: u32, idx: u32, max_side: u32, out: u32)
 #[no_mangle]
 pub extern "C" fn mya_composite(e: u32, out: u32) -> u32 {
     match with_engine(e, |eng| {
-        let r = eng.refresh_composite();
-        (r.px.len(), r.px.as_ptr() as u32)
+        // 用拆分缓存：底层 ⊕ 活动层 ⊕ 上层，笔画期间避免全图重合成
+        let result = match &eng.comp_cache {
+            Some((v, idx, base, above)) if *v == eng.doc_version => {
+                let mut o = base.clone();
+                if let Some(l) = eng.doc.layers.get(*idx as usize) {
+                    if l.visible {
+                        composite::over_layer(&mut o, l);
+                    }
+                }
+                composite::over_raster(&mut o, above, BlendMode::Normal, 1.0, None);
+                o
+            }
+            _ => {
+                let r = eng.doc.composite();
+                // 无笔迹会话时缓存整幅结果（版本不变即可复用）
+                eng.comp_cache = Some((
+                    eng.doc_version,
+                    u32::MAX,
+                    Raster::new(r.w, r.h),
+                    r.clone(),
+                ));
+                r
+            }
+        };
+        eng.out_rgba = result;
+        (eng.out_rgba.px.len(), eng.out_rgba.px.as_ptr() as u32)
     }) {
         Some((len, ptr)) => {
             unsafe { write_out(out, len, ptr) };
@@ -684,6 +744,7 @@ pub extern "C" fn mya_brush_begin(
                 pressure: c[2],
             })
             .collect();
+        ensure_comp_cache(eng, idx);
         let mask = if eng.doc.sel_active {
             Some(&eng.doc.selection)
         } else {
@@ -912,6 +973,7 @@ pub extern "C" fn mya_sel_mask(e: u32, out: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_sel_clear(e: u32, layer_idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(layer_idx as usize) {
             selection::clear_pixels(&mut l.raster, &eng.doc.selection.clone());
             1
@@ -925,6 +987,7 @@ pub extern "C" fn mya_sel_clear(e: u32, layer_idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_sel_fill(e: u32, layer_idx: u32, color: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(layer_idx as usize) {
             selection::fill_pixels(&mut l.raster, &eng.doc.selection.clone(), Rgba::from_u32(color));
             1
@@ -948,6 +1011,7 @@ fn filter_mask(eng: &Engine) -> Option<&crate::mask::Mask> {
 #[no_mangle]
 pub extern "C" fn mya_filter_bc(e: u32, idx: u32, brightness: f32, contrast: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::brightness_contrast(&mut l.raster, m.as_ref(), brightness, contrast);
@@ -962,6 +1026,7 @@ pub extern "C" fn mya_filter_bc(e: u32, idx: u32, brightness: f32, contrast: f32
 #[no_mangle]
 pub extern "C" fn mya_filter_hsl(e: u32, idx: u32, hue_deg: f32, sat: f32, light: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::hue_saturation(&mut l.raster, m.as_ref(), hue_deg, sat, light);
@@ -976,6 +1041,7 @@ pub extern "C" fn mya_filter_hsl(e: u32, idx: u32, hue_deg: f32, sat: f32, light
 #[no_mangle]
 pub extern "C" fn mya_filter_blur(e: u32, idx: u32, radius: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::gaussian_blur(&mut l.raster, m.as_ref(), radius);
@@ -993,6 +1059,16 @@ pub extern "C" fn mya_filter_blur(e: u32, idx: u32, radius: f32) -> u32 {
 pub extern "C" fn mya_history_begin(e: u32) -> u32 {
     with_engine(e, |eng| {
         eng.history.begin(&eng.doc);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// 单图层快照（画笔/滤镜/属性修改，大文档性能关键）
+#[no_mangle]
+pub extern "C" fn mya_history_begin_layer(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.history.begin_layer(&eng.doc, idx as usize);
         1
     })
     .unwrap_or(0)
@@ -1024,6 +1100,7 @@ pub extern "C" fn mya_history_cancel(e: u32) -> u32 {
 pub extern "C" fn mya_history_undo(e: u32) -> u32 {
     with_engine(e, |eng| {
         if eng.history.undo(&mut eng.doc) {
+            bump(eng);
             1
         } else {
             0
@@ -1036,6 +1113,7 @@ pub extern "C" fn mya_history_undo(e: u32) -> u32 {
 pub extern "C" fn mya_history_redo(e: u32) -> u32 {
     with_engine(e, |eng| {
         if eng.history.redo(&mut eng.doc) {
+            bump(eng);
             1
         } else {
             0
@@ -1088,6 +1166,7 @@ pub extern "C" fn mya_history_undo_label(e: u32, i: u32, out: u32) -> u32 {
 pub extern "C" fn mya_history_goto(e: u32, target: u32) -> u32 {
     with_engine(e, |eng| {
         if eng.history.goto(&mut eng.doc, target as usize) {
+            bump(eng);
             1
         } else {
             0
@@ -1211,6 +1290,7 @@ pub extern "C" fn mya_load_project(e: u32, ptr: u32, len: u32) -> u32 {
             eng.reset_buffers();
             // 加载新文档后清空历史，避免撤销回到旧文档状态
             eng.history.clear();
+            bump(eng);
             1
         } else {
             0
@@ -1233,6 +1313,7 @@ pub extern "C" fn mya_engine_size(e: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_translate_layer(e: u32, idx: u32, dx: f32, dy: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             transform::translate(&mut l.raster, dx.round() as i64, dy.round() as i64);
             1
@@ -1254,6 +1335,7 @@ pub extern "C" fn mya_shift_layer_from(
     dy: f32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let Some(l) = eng.doc.layers.get_mut(idx as usize) else {
             return 0;
         };
@@ -1294,6 +1376,7 @@ pub extern "C" fn mya_transform_layer(
     ty: f32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             transform::transform(&mut l.raster, None, cx, cy, sx, sy, rot, tx, ty);
             1
@@ -1318,6 +1401,7 @@ pub extern "C" fn mya_transform_selection(
     ty: f32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = eng.doc.selection.clone();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             let src = l.raster.clone();
@@ -1344,6 +1428,7 @@ pub extern "C" fn mya_bucket_fill(
     color: u32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = if eng.doc.sel_active {
             Some(eng.doc.selection.clone())
         } else {
@@ -1380,6 +1465,7 @@ pub extern "C" fn mya_gradient(
     c1: u32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = if eng.doc.sel_active {
             Some(eng.doc.selection.clone())
         } else {
@@ -1410,6 +1496,7 @@ pub extern "C" fn mya_gradient(
 #[no_mangle]
 pub extern "C" fn mya_filter_invert(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::invert(&mut l.raster, m.as_ref());
@@ -1424,6 +1511,7 @@ pub extern "C" fn mya_filter_invert(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_filter_desaturate(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::desaturate(&mut l.raster, m.as_ref());
@@ -1438,6 +1526,7 @@ pub extern "C" fn mya_filter_desaturate(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_filter_threshold(e: u32, idx: u32, level: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::threshold(&mut l.raster, m.as_ref(), level);
@@ -1452,6 +1541,7 @@ pub extern "C" fn mya_filter_threshold(e: u32, idx: u32, level: f32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_filter_posterize(e: u32, idx: u32, levels: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::posterize(&mut l.raster, m.as_ref(), levels);
@@ -1466,6 +1556,7 @@ pub extern "C" fn mya_filter_posterize(e: u32, idx: u32, levels: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_filter_levels(e: u32, idx: u32, black: f32, white: f32, gamma: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::levels(&mut l.raster, m.as_ref(), black, white, gamma);
@@ -1480,6 +1571,7 @@ pub extern "C" fn mya_filter_levels(e: u32, idx: u32, black: f32, white: f32, ga
 #[no_mangle]
 pub extern "C" fn mya_filter_curves(e: u32, idx: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::curves(&mut l.raster, m.as_ref(), x1, y1, x2, y2);
@@ -1494,6 +1586,7 @@ pub extern "C" fn mya_filter_curves(e: u32, idx: u32, x1: f32, y1: f32, x2: f32,
 #[no_mangle]
 pub extern "C" fn mya_filter_sharpen(e: u32, idx: u32, amount: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let m = filter_mask(eng).cloned();
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             filters::sharpen(&mut l.raster, m.as_ref(), amount);
@@ -1510,6 +1603,7 @@ pub extern "C" fn mya_filter_sharpen(e: u32, idx: u32, amount: f32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_crop(e: u32, x: f32, y: f32, w: f32, h: f32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let (x, y) = (x.floor() as u32, y.floor() as u32);
         let (w, h) = (w.floor().max(1.0) as u32, h.floor().max(1.0) as u32);
         if eng.doc.crop(x, y, w, h) {
@@ -1525,6 +1619,7 @@ pub extern "C" fn mya_crop(e: u32, x: f32, y: f32, w: f32, h: f32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_resize_canvas(e: u32, w: u32, h: u32, anchor: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if eng.doc.resize_canvas(w, h, anchor) {
             eng.reset_buffers();
             1
@@ -1540,6 +1635,7 @@ pub extern "C" fn mya_resize_canvas(e: u32, w: u32, h: u32, anchor: u32) -> u32 
 #[no_mangle]
 pub extern "C" fn mya_layer_add_mask(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             l.mask = Some(Mask::filled(eng.doc.w, eng.doc.h, 255));
             1
@@ -1553,6 +1649,7 @@ pub extern "C" fn mya_layer_add_mask(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_layer_remove_mask(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
             l.mask = None;
             1
@@ -1578,6 +1675,7 @@ pub extern "C" fn mya_layer_has_mask(e: u32, idx: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_layer_apply_mask(e: u32, idx: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let Some(l) = eng.doc.layers.get_mut(idx as usize) else {
             return 0;
         };
@@ -1617,6 +1715,7 @@ pub extern "C" fn mya_mask_begin(
     erase: u32,
 ) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let v = mask_pts(pts_ptr, pts_count);
         if v.is_empty() {
             return 0;
@@ -1655,6 +1754,7 @@ pub extern "C" fn mya_mask_begin(
 #[no_mangle]
 pub extern "C" fn mya_mask_append(e: u32, pts_ptr: u32, pts_count: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let v = mask_pts(pts_ptr, pts_count);
         if v.is_empty() {
             return 0;
@@ -1671,6 +1771,7 @@ pub extern "C" fn mya_mask_append(e: u32, pts_ptr: u32, pts_count: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn mya_mask_end(e: u32) -> u32 {
     with_engine(e, |eng| {
+        bump(eng);
         let Some((idx, mut scratch, mut sess)) = eng.mask_scratch.take() else {
             return 0;
         };

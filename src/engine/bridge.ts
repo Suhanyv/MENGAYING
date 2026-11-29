@@ -70,6 +70,7 @@ export interface WasmExports {
   mya_filter_hsl(e: number, idx: number, hueDeg: number, sat: number, light: number): number;
   mya_filter_blur(e: number, idx: number, radius: number): number;
   mya_history_begin(e: number): number;
+  mya_history_begin_layer(e: number, idx: number): number;
   mya_history_commit(e: number, labelPtr: number, labelLen: number): number;
   mya_history_cancel(e: number): number;
   mya_history_undo(e: number): number;
@@ -636,6 +637,11 @@ export class Engine {
 
   historyBegin(): void {
     this.ex.mya_history_begin(this.id);
+  }
+
+  /** 单图层增量快照（画笔/滤镜/属性修改，大文档性能关键） */
+  historyBeginLayer(idx: number): void {
+    this.ex.mya_history_begin_layer(this.id, idx);
   }
 
   historyCommit(label: string): boolean {

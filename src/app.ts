@@ -426,6 +426,19 @@ export class App implements AppLike {
     this.refresh();
   }
 
+  /** 单图层增量提交（画笔/滤镜/属性等只影响当前图层的操作） */
+  commitLayer(label: string, fn: () => void): void {
+    this.engine.historyCancel();
+    this.engine.historyBeginLayer(this.state.activeLayer);
+    fn();
+    const changed = this.engine.historyCommit(label);
+    if (changed) {
+      this.dirty = true;
+      this.layerGen++;
+    }
+    this.refresh();
+  }
+
   // ================= AppLike 实现 =================
 
   brushParams(): BrushParams {
@@ -453,7 +466,7 @@ export class App implements AppLike {
 
   beginStroke(): void {
     this.engine.historyCancel();
-    this.engine.historyBegin();
+    this.engine.historyBeginLayer(this.state.activeLayer);
   }
 
   previewStroke(pts: { x: number; y: number; pressure: number }[], first: boolean): void {
@@ -515,7 +528,7 @@ export class App implements AppLike {
 
   bucketFillAt(x: number, y: number, contiguous: boolean): void {
     const [r, g, b] = hexToRgb(this.state.fg);
-    this.commit(t("tool.bucket"), () =>
+    this.commitLayer(t("tool.bucket"), () =>
       this.engine.bucketFill(this.state.activeLayer, x, y, this.state.wandTolerance, contiguous, packColor(r, g, b)),
     );
   }
@@ -523,7 +536,7 @@ export class App implements AppLike {
   gradientApply(a: Vec2, b: Vec2, radial: boolean): void {
     const [r0, g0, b0] = hexToRgb(this.state.fg);
     const [r1, g1, b1] = hexToRgb(this.state.bg);
-    this.commit(t("tool.gradient"), () =>
+    this.commitLayer(t("tool.gradient"), () =>
       this.engine.gradient(
         this.state.activeLayer,
         radial ? 1 : 0,
@@ -777,7 +790,7 @@ export class App implements AppLike {
     if (this.engine.layerHasMask(idx)) {
       this.state.maskEditing = !this.state.maskEditing;
     } else {
-      this.commit(t("mask.add"), () => this.engine.layerAddMask(idx));
+      this.commitLayer(t("mask.add"), () => this.engine.layerAddMask(idx));
       this.state.maskEditing = true;
     }
     this.refreshMaskStatus();
@@ -788,7 +801,7 @@ export class App implements AppLike {
     const idx = this.state.activeLayer;
     if (!this.engine.layerHasMask(idx)) return;
     this.state.maskEditing = false;
-    this.commit(t("mask.remove"), () => this.engine.layerRemoveMask(idx));
+    this.commitLayer(t("mask.remove"), () => this.engine.layerRemoveMask(idx));
     this.refreshMaskStatus();
   }
 
@@ -796,7 +809,7 @@ export class App implements AppLike {
     const idx = this.state.activeLayer;
     if (!this.engine.layerHasMask(idx)) return;
     this.state.maskEditing = false;
-    this.commit(t("mask.apply"), () => this.engine.layerApplyMask(idx));
+    this.commitLayer(t("mask.apply"), () => this.engine.layerApplyMask(idx));
     this.refreshMaskStatus();
   }
 
@@ -1250,7 +1263,7 @@ export class App implements AppLike {
   private commitTransform(): void {
     const s = this.transformState!;
     const selActive = this.engine.selActive();
-    this.commit(t("edit.freeTransform"), () => {
+    this.commitLayer(t("edit.freeTransform"), () => {
       if (selActive) {
         this.engine.transformSelection(
           this.state.activeLayer,
@@ -1455,7 +1468,7 @@ export class App implements AppLike {
 
   clearSelectionContent(): void {
     if (!this.engine.selActive()) return;
-    this.commit(t("edit.clearSel"), () => this.engine.selClear(this.state.activeLayer));
+    this.commitLayer(t("edit.clearSel"), () => this.engine.selClear(this.state.activeLayer));
   }
 
   fillSelectionDialog(): void {
@@ -1465,7 +1478,7 @@ export class App implements AppLike {
       fields: [{ key: "color", label: t("dialog.fillColor"), type: "color", value: this.state.fg }],
       onSubmit: (v) => {
         const [r, g, b] = hexToRgb(String(v.color));
-        this.commit(t("edit.fillSel"), () => this.engine.selFill(this.state.activeLayer, packColor(r, g, b)));
+        this.commitLayer(t("edit.fillSel"), () => this.engine.selFill(this.state.activeLayer, packColor(r, g, b)));
       },
     });
   }
@@ -1480,7 +1493,7 @@ export class App implements AppLike {
         { key: "c", label: t("dialog.bcContrast"), type: "range", value: 0, min: -100, max: 100 },
       ],
       onSubmit: (v) =>
-        this.commit(t("image.bc"), () =>
+        this.commitLayer(t("image.bc"), () =>
           this.engine.filterBC(this.state.activeLayer, Number(v.b), Number(v.c)),
         ),
     });
@@ -1495,7 +1508,7 @@ export class App implements AppLike {
         { key: "light", label: t("dialog.lightness"), type: "range", value: 0, min: -100, max: 100 },
       ],
       onSubmit: (v) =>
-        this.commit(t("image.hsl"), () =>
+        this.commitLayer(t("image.hsl"), () =>
           this.engine.filterHSL(this.state.activeLayer, Number(v.hue), Number(v.sat), Number(v.light)),
         ),
     });
@@ -1506,18 +1519,18 @@ export class App implements AppLike {
       title: t("image.blur"),
       fields: [{ key: "r", label: t("dialog.radius"), type: "number", value: 5, min: 0.5, max: 25, step: 0.5 }],
       onSubmit: (v) =>
-        this.commit(t("image.blur"), () =>
+        this.commitLayer(t("image.blur"), () =>
           this.engine.filterBlur(this.state.activeLayer, Number(v.r)),
         ),
     });
   }
 
   invertAction(): void {
-    this.commit(t("image.invert"), () => this.engine.filterInvert(this.state.activeLayer));
+    this.commitLayer(t("image.invert"), () => this.engine.filterInvert(this.state.activeLayer));
   }
 
   desaturateAction(): void {
-    this.commit(t("image.desaturate"), () => this.engine.filterDesaturate(this.state.activeLayer));
+    this.commitLayer(t("image.desaturate"), () => this.engine.filterDesaturate(this.state.activeLayer));
   }
 
   thresholdDialog(): void {
@@ -1525,7 +1538,7 @@ export class App implements AppLike {
       title: t("image.threshold"),
       fields: [{ key: "level", label: t("dialog.threshold"), type: "range", value: 128, min: 0, max: 255 }],
       onSubmit: (v) =>
-        this.commit(t("image.threshold"), () =>
+        this.commitLayer(t("image.threshold"), () =>
           this.engine.filterThreshold(this.state.activeLayer, Number(v.level)),
         ),
     });
@@ -1536,7 +1549,7 @@ export class App implements AppLike {
       title: t("image.posterize"),
       fields: [{ key: "levels", label: t("dialog.posterize"), type: "number", value: 4, min: 2, max: 32 }],
       onSubmit: (v) =>
-        this.commit(t("image.posterize"), () =>
+        this.commitLayer(t("image.posterize"), () =>
           this.engine.filterPosterize(this.state.activeLayer, Number(v.levels)),
         ),
     });
@@ -1551,7 +1564,7 @@ export class App implements AppLike {
         { key: "gamma", label: t("dialog.gamma"), type: "range", value: 1, min: 0.1, max: 5, step: 0.05 },
       ],
       onSubmit: (v) =>
-        this.commit(t("image.levels"), () =>
+        this.commitLayer(t("image.levels"), () =>
           this.engine.filterLevels(this.state.activeLayer, Number(v.black), Number(v.white), Number(v.gamma)),
         ),
     });
@@ -1567,7 +1580,7 @@ export class App implements AppLike {
         { key: "y2", label: t("dialog.curvePoint2Out"), type: "range", value: 0.75, min: 0, max: 1, step: 0.01 },
       ],
       onSubmit: (v) =>
-        this.commit(t("image.curves"), () =>
+        this.commitLayer(t("image.curves"), () =>
           this.engine.filterCurves(
             this.state.activeLayer,
             Number(v.x1),
@@ -1584,7 +1597,7 @@ export class App implements AppLike {
       title: t("image.sharpen"),
       fields: [{ key: "amount", label: t("dialog.amount"), type: "range", value: 0.5, min: 0, max: 1, step: 0.01 }],
       onSubmit: (v) =>
-        this.commit(t("image.sharpen"), () =>
+        this.commitLayer(t("image.sharpen"), () =>
           this.engine.filterSharpen(this.state.activeLayer, Number(v.amount)),
         ),
     });

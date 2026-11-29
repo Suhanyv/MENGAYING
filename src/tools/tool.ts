@@ -29,6 +29,7 @@ export interface AppLike {
   gradientApply(a: Vec2, b: Vec2, radial: boolean): void;
   cropTo(a: Vec2, b: Vec2): void;
   commit(label: string, fn: () => void): void;
+  commitLayer(label: string, fn: () => void): void;
   refreshSelection(): void;
   applySelShape(kind: 0 | 1, a: Vec2, b: Vec2, mode: number): void;
   applySelLasso(pts: Vec2[], mode: number): void;

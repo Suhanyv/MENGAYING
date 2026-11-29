@@ -41,6 +41,10 @@ pub struct Engine {
     pub mask_scratch: Option<(u32, raster::Raster, brush::StrokeSession)>,
     /// 内部剪贴板：(x, y, w, h, rgba)
     pub clip: Option<(u32, u32, u32, u32, Vec<u8>)>,
+    /// 文档版本号（复合缓存失效用）
+    pub doc_version: u64,
+    /// 复合拆分缓存：(版本, 拆分图层, 下层合成, 上层合成)
+    pub comp_cache: Option<(u64, u32, raster::Raster, raster::Raster)>,
 }
 
 impl Engine {
@@ -61,6 +65,8 @@ impl Engine {
             stroke_session: None,
             mask_scratch: None,
             clip: None,
+            doc_version: 0,
+            comp_cache: None,
         }
     }
 
