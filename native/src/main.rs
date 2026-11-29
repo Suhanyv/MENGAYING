@@ -880,25 +880,11 @@ impl App {
 
         if let Some(tex) = &self.tex {
             let (doc_w, doc_h) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
-            // 未旋转的文档矩形
-            let top_left = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
-            let bottom_right = self.view.doc_to_screen(egui::pos2(doc_w, doc_h));
-            let img_rect = egui::Rect::from_two_pos(top_left, bottom_right);
-            // 旋转后的四角与包围盒
-            let c = img_rect.center();
-            let (s, co) = self.view.rot.sin_cos();
-            let corner = |dx: f32, dy: f32| {
-                egui::pos2(
-                    c.x + dx * co - dy * s,
-                    c.y + dx * s + dy * co,
-                )
-            };
-            let hw = img_rect.width() / 2.0;
-            let hh = img_rect.height() / 2.0;
-            let p0 = corner(-hw, -hh);
-            let p1 = corner(hw, -hh);
-            let p2 = corner(hw, hh);
-            let p3 = corner(-hw, hh);
+            // 文档四角（doc_to_screen 已含旋转 → 直接得到旋转后的四边形）
+            let p0 = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
+            let p1 = self.view.doc_to_screen(egui::pos2(doc_w, 0.0));
+            let p2 = self.view.doc_to_screen(egui::pos2(doc_w, doc_h));
+            let p3 = self.view.doc_to_screen(egui::pos2(0.0, doc_h));
             let aabb = egui::Rect::from_min_max(
                 egui::pos2(
                     p0.x.min(p1.x).min(p2.x).min(p3.x),
@@ -944,8 +930,27 @@ impl App {
                     y += 32.0;
                 }
             }
-            // 旋转绘制文档纹理
-            paint_image_rotated(ui.painter(), tex.id(), c, hw, hh, self.view.rot);
+            // 绘制文档纹理（四角直接映射 UV，不重复旋转）
+            {
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                let uvs = [
+                    egui::pos2(0.0, 0.0),
+                    egui::pos2(1.0, 0.0),
+                    egui::pos2(1.0, 1.0),
+                    egui::pos2(0.0, 1.0),
+                ];
+                let pts = [p0, p1, p2, p3];
+                for i in 0..4 {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: pts[i],
+                        uv: uvs[i],
+                        color: egui::Color32::WHITE,
+                    });
+                }
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                ui.painter().add(egui::Shape::mesh(mesh));
+            }
             // 旋转边框
             let stroke = egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92));
             let p = ui.painter();
