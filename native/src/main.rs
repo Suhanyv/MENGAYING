@@ -970,8 +970,27 @@ impl App {
                 }
             }
             if resp.dragged_by(egui::PointerButton::Primary) && self.drawing {
-                if let Some(p) = hover {
-                    self.stroke_move(p);
+                // 消息级采样：吃掉本帧内全部指针事件（比每帧 1 点密度更高，延迟更低）
+                let raw_moves: Vec<egui::Pos2> = ui.input(|i| {
+                    i.raw
+                        .events
+                        .iter()
+                        .filter_map(|e| match e {
+                            egui::Event::PointerMoved(p) => Some(*p),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                if raw_moves.is_empty() {
+                    if let Some(p) = hover {
+                        self.stroke_move(p);
+                    }
+                } else {
+                    for p in raw_moves {
+                        if let Some(d) = self.view.screen_to_doc(rect, p) {
+                            self.stroke_move(d);
+                        }
+                    }
                 }
                 ui.ctx().request_repaint();
             }

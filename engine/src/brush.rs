@@ -187,7 +187,41 @@ pub fn stamp_tipped(
             let coverage = if d <= hardness {
                 1.0
             } else {
-                1.0 - smoothstep((d - hardness) / falloff_zone)
+                let t = (d - hardness) / falloff_zone;
+                if t >= 1.0 {
+                    continue;
+                }
+                // 边缘 2×2 超采样（抗锯齿）
+                let mut cov = 0.0f32;
+                for sy in [-0.25f32, 0.25f32] {
+                    for sx in [-0.25f32, 0.25f32] {
+                        let ex2 = (dx + sx) * cos + (dy + sy) * sin;
+                        let ey2 = -(dx + sx) * sin + (dy + sy) * cos;
+                        let d2 = if square {
+                            let dxn = ex2.abs() / rx;
+                            let dynv = ey2.abs() / ry;
+                            if dxn > 1.0 || dynv > 1.0 {
+                                continue;
+                            }
+                            dxn.max(dynv)
+                        } else {
+                            let dd = (ex2 * ex2) / (rx * rx) + (ey2 * ey2) / (ry * ry);
+                            if dd >= 1.0 {
+                                continue;
+                            }
+                            dd.sqrt()
+                        };
+                        if d2 <= hardness {
+                            cov += 1.0;
+                        } else {
+                            let t2 = (d2 - hardness) / falloff_zone;
+                            if t2 < 1.0 {
+                                cov += 1.0 - smoothstep(t2);
+                            }
+                        }
+                    }
+                }
+                cov / 4.0
             };
             let a = opacity * coverage;
             if a <= 0.0 {
