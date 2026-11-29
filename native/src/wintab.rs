@@ -59,6 +59,8 @@ struct Packet {
 
 static OPENED: AtomicBool = AtomicBool::new(false);
 static PKT_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 打开结果：0=未尝试 1=成功 2=WTInfoA 失败(无 WinTab) 3=WTOpen 失败 4=函数缺失
+pub static OPEN_RESULT: AtomicUsize = AtomicUsize::new(0);
 
 fn wintab_addr(name: &'static [u8]) -> usize {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -82,7 +84,7 @@ fn wintab_addr(name: &'static [u8]) -> usize {
 
 /// 安装：查询默认上下文并打开（系统光标模式 + 消息模式）
 pub fn install(hwnd: HWND) {
-    if OPENED.load(Ordering::Relaxed) {
+    if OPENED.load(Ordering::Relaxed) || OPEN_RESULT.load(Ordering::Relaxed) != 0 {
         return;
     }
     let mut lc: LogContext = unsafe { std::mem::zeroed() };
@@ -90,10 +92,12 @@ pub fn install(hwnd: HWND) {
     type I = unsafe extern "system" fn(u32, u32, *mut core::ffi::c_void) -> u32;
     let wt_info: I = unsafe { std::mem::transmute(wintab_addr(b"WTInfoA")) };
     if wt_info as usize == 0 {
+        OPEN_RESULT.store(4, Ordering::Relaxed);
         return;
     }
     let ok = unsafe { wt_info(0, 0, &mut lc as *mut _ as *mut _) };
     if ok == 0 {
+        OPEN_RESULT.store(2, Ordering::Relaxed);
         return; // 未安装 WinTab 驱动
     }
     lc.options |= CXO_SYSTEM | CXO_MESSAGES;
@@ -104,11 +108,15 @@ pub fn install(hwnd: HWND) {
     type O = unsafe extern "system" fn(HWND, *const core::ffi::c_void, i32) -> isize;
     let wt_open: O = unsafe { std::mem::transmute(wintab_addr(b"WTOpenA")) };
     if wt_open as usize == 0 {
+        OPEN_RESULT.store(4, Ordering::Relaxed);
         return;
     }
     let hctx = unsafe { wt_open(hwnd, &lc as *const _ as *const _, 1) };
     if hctx != 0 {
         OPENED.store(true, Ordering::Relaxed);
+        OPEN_RESULT.store(1, Ordering::Relaxed);
+    } else {
+        OPEN_RESULT.store(3, Ordering::Relaxed);
     }
 }
 

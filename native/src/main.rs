@@ -165,6 +165,8 @@ struct App {
     restore_checked: bool,
     // 帮助窗口
     show_help: bool,
+    // 压感诊断日志
+    last_penlog: std::time::Instant,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -322,6 +324,7 @@ impl App {
             last_auto: std::time::Instant::now(),
             restore_checked: false,
             show_help: false,
+            last_penlog: std::time::Instant::now(),
         }
     }
 
@@ -479,6 +482,7 @@ impl App {
             last_auto: std::time::Instant::now(),
             restore_checked: true,
             show_help: false,
+            last_penlog: std::time::Instant::now(),
         };
     }
 
@@ -1782,10 +1786,42 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(20));
 
+        // 压感诊断日志（每 5 秒）
+        if now.duration_since(self.last_penlog) > std::time::Duration::from_secs(5) {
+            self.last_penlog = now;
+            let (pm, penm, inst) = pen::stats();
+            let (wt_open, wt_pkts) = wintab::stats();
+            let (active, s) = pen::sample();
+            let _ = std::fs::write(
+                "F:\\temp\\native-pen.log",
+                format!(
+                    "指针 {pm} 笔 {penm} WinTab {} {} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
+                    if wt_open { "开" } else { "无" },
+                    wt_pkts,
+                    inst,
+                    s.pressure,
+                    s.in_contact,
+                    s.tilt_x,
+                    s.tilt_y,
+                    chrono_like_ts()
+                ),
+            );
+        }
+
         if self.drawing {
             ctx.request_repaint();
         }
     }
+}
+
+fn chrono_like_ts() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (h, m, s) = (secs / 3600 % 24 + 8, secs / 60 % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 impl App {
