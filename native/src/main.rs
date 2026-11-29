@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 mod pen;
 mod text;
+mod theme;
 mod wintab;
 
 use eframe::egui;
@@ -167,6 +168,8 @@ struct App {
     show_help: bool,
     // 压感诊断日志
     last_penlog: std::time::Instant,
+    // 主题
+    theme: theme::ThemeDef,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -226,40 +229,13 @@ impl App {
         let _ = loaded;
         cc.egui_ctx.set_fonts(fonts);
 
-        // 品牌化主题：深空蓝紫 + 圆角 + 定制控件样式
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(6.0, 7.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.slider_width = 140.0;
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = egui::Color32::from_rgb(21, 23, 33);
-        v.window_fill = egui::Color32::from_rgb(27, 29, 41);
-        v.faint_bg_color = egui::Color32::from_rgb(36, 39, 54);
-        v.extreme_bg_color = egui::Color32::from_rgb(15, 16, 23);
-        v.override_text_color = Some(egui::Color32::from_rgb(236, 239, 246));
-        v.selection.bg_fill = egui::Color32::from_rgb(118, 130, 235);
-        v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 162, 248));
-        v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 60, 80));
-        v.window_corner_radius = egui::CornerRadius::same(9);
-        v.widgets.noninteractive.bg_stroke =
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(50, 54, 72));
-        v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(32, 35, 48);
-        v.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 39, 54);
-        v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(42, 46, 62);
-        v.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 50, 68);
-        v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(84, 96, 160);
-        v.widgets.active.bg_fill = egui::Color32::from_rgb(84, 96, 160);
-        v.widgets.active.corner_radius = egui::CornerRadius::same(6);
-        v.widgets.open.bg_fill = egui::Color32::from_rgb(56, 60, 82);
-        style.visuals = v;
-        use egui::{FontFamily, FontId, TextStyle};
-        style.text_styles.insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Button, FontId::new(14.5, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
-        cc.egui_ctx.set_style(style);
+        // 主题（加载持久化设置 → 全套样式）
+        let dd = data_dir();
+        let theme = std::fs::read_to_string(dd.join("theme.txt"))
+            .ok()
+            .and_then(|s| theme::from_line(&s))
+            .unwrap_or(theme::DEFAULT_THEME);
+        cc.egui_ctx.set_style(theme::app_style(&theme));
 
         // 数位板笔输入（压力/倾斜）：窗口子类化，懒安装（首帧由 sample() 触发）
         pen::install();
@@ -325,6 +301,7 @@ impl App {
             restore_checked: false,
             show_help: false,
             last_penlog: std::time::Instant::now(),
+            theme,
         }
     }
 
@@ -483,6 +460,7 @@ impl App {
             restore_checked: true,
             show_help: false,
             last_penlog: std::time::Instant::now(),
+            theme: self.theme,
         };
     }
 
@@ -740,12 +718,12 @@ impl App {
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
         self.canvas_rect = rect;
-        // 底色：竖向渐变（替代纯黑）
+        // 底色：竖向渐变（主题强调色微染 + 底色）
         paint_gradient(
             ui.painter(),
             rect,
-            egui::Color32::from_rgb(52, 58, 78),
-            egui::Color32::from_rgb(24, 26, 37),
+            theme::mix(self.theme.accent_a, self.theme.bg, 0.22),
+            egui::Color32::from_rgb(self.theme.bg[0], self.theme.bg[1], self.theme.bg[2]),
         );
 
         let (doc_w, doc_h) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
@@ -1228,14 +1206,14 @@ impl App {
             let sel = self.tool == t;
             let btn = egui::Button::new(egui::RichText::new(icon).size(18.0))
                 .fill(if sel {
-                    egui::Color32::from_rgb(96, 108, 220)
+                    theme::accent(&self.theme)
                 } else {
                     egui::Color32::TRANSPARENT
                 })
                 .stroke(egui::Stroke::new(
                     1.0,
                     if sel {
-                        egui::Color32::from_rgb(140, 152, 245)
+                        theme::accent_light(&self.theme)
                     } else {
                         egui::Color32::TRANSPARENT
                     },
@@ -1250,6 +1228,57 @@ impl App {
     }
 
     fn right_panels(&mut self, ui: &mut egui::Ui) {
+        // 主题
+        egui::CollapsingHeader::new(egui::RichText::new("🎨 主题").strong())
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, def) in theme::PRESETS {
+                        let col = theme::accent(def);
+                        if ui
+                            .add(
+                                egui::Button::new("")
+                                    .fill(col)
+                                    .min_size(egui::vec2(22.0, 22.0)),
+                            )
+                            .on_hover_text(*name)
+                            .clicked()
+                        {
+                            self.theme = *def;
+                            self.apply_theme(ui.ctx());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("强调A");
+                    let mut c = self.theme.accent_a;
+                    if ui.color_edit_button_srgb(&mut c).changed() {
+                        self.theme.accent_a = c;
+                        self.apply_theme(ui.ctx());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("强调B");
+                    let mut c = self.theme.accent_b;
+                    if ui.color_edit_button_srgb(&mut c).changed() {
+                        self.theme.accent_b = c;
+                        self.apply_theme(ui.ctx());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("底色");
+                    let mut c = self.theme.bg;
+                    if ui.color_edit_button_srgb(&mut c).changed() {
+                        self.theme.bg = c;
+                        self.apply_theme(ui.ctx());
+                    }
+                });
+                if ui.button("重置默认").clicked() {
+                    self.theme = theme::DEFAULT_THEME;
+                    self.apply_theme(ui.ctx());
+                }
+            });
+
         // 颜色
         egui::CollapsingHeader::new(egui::RichText::new("🎨 颜色").strong())
             .default_open(true)
@@ -1498,6 +1527,12 @@ impl App {
                     }
                 }
             });
+    }
+
+    /// 应用主题（刷新样式 + 持久化）
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        ctx.set_style(theme::app_style(&self.theme));
+        let _ = std::fs::write(self.data_dir.join("theme.txt"), theme::to_line(&self.theme));
     }
 
     fn menu(&mut self, ui: &mut egui::Ui) {
