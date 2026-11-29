@@ -96,7 +96,7 @@ impl Arena {
             }
             return ptr as u32;
         }
-        // 2) bump 分配（分块推进）
+        // 2) bump 分配（分块推进，地址 = 块真实指针 + 偏移）
         loop {
             if self.bump_chunk >= self.chunks.len() {
                 // 新分块：OOM 时优雅失败（返回 0）
@@ -110,8 +110,7 @@ impl Arena {
             }
             let room = CHUNK_SIZE - self.bump_off;
             if room >= size {
-                let base = self.bump_chunk * CHUNK_SIZE;
-                let ptr = base + self.bump_off;
+                let ptr = self.chunks[self.bump_chunk].as_ptr() as usize + self.bump_off;
                 self.bump_off += size;
                 return ptr as u32;
             }
