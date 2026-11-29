@@ -5,6 +5,8 @@ export interface MenuEntry {
   label: string;
   shortcut?: string;
   action?: () => void;
+  /** 勾选态（面板显隐等） */
+  checked?: boolean;
 }
 
 export interface MenuDef {
@@ -68,6 +70,12 @@ export class MenuBar {
       const item = document.createElement("button");
       item.className = "menu-item";
       const lab = document.createElement("span");
+      if (entry.checked !== undefined) {
+        const ck = document.createElement("span");
+        ck.className = "menu-check";
+        ck.textContent = entry.checked ? "✓" : "";
+        item.appendChild(ck);
+      }
       lab.textContent = entry.label;
       item.appendChild(lab);
       if (entry.shortcut) {

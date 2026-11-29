@@ -117,6 +117,9 @@ export class App implements AppLike {
     brushPressureOpacity: true,
     brushPressureCurve: 0 as 0 | 1 | 2,
     theme: { ...DEFAULT_THEME } as ThemeDef,
+    panels: ["nav", "theme", "color", "brush", "layers", "history", "api"] as string[],
+    panelCollapsed: {} as Record<string, boolean>,
+    rightWidth: 272,
   };
 
   private transformState: {
@@ -206,6 +209,7 @@ export class App implements AppLike {
     this.startAutosave();
     void this.loadRecent();
     void this.loadTheme();
+    void this.loadPanels();
     void this.restoreAutosavePrompt();
     this.installErrorLogger();
   }
@@ -291,6 +295,50 @@ export class App implements AppLike {
 
     this.right = document.createElement("div");
     this.right.className = "right";
+    this.applyRightWidth();
+    // 右栏宽度拖拽
+    const resizer = document.createElement("div");
+    resizer.className = "right-resizer";
+    let resizing = false;
+    resizer.addEventListener("pointerdown", (e) => {
+      resizing = true;
+      resizer.setPointerCapture(e.pointerId);
+    });
+    resizer.addEventListener("pointermove", (e) => {
+      if (!resizing) return;
+      const rect = this.right.getBoundingClientRect();
+      const w = Math.round(rect.right - e.clientX);
+      this.state.rightWidth = Math.min(420, Math.max(180, w));
+      this.applyRightWidth();
+    });
+    resizer.addEventListener("pointerup", () => {
+      resizing = false;
+      void this.savePanelSettings();
+    });
+    this.right.appendChild(resizer);
+    // 面板拖拽排序（整栏级监听，只处理面板手柄发起的拖动）
+    this.right.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      const dragged = this.right.querySelector<HTMLElement>(".panel-dragging");
+      if (!dragged) return;
+      const boxes = Array.from(this.right.querySelectorAll<HTMLElement>(".panel-box"));
+      const target = boxes.find((b) => {
+        const r = b.getBoundingClientRect();
+        return e.clientY < r.top + r.height / 2;
+      });
+      if (target && target !== dragged) {
+        this.right.insertBefore(dragged, target);
+      }
+    });
+    this.right.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const boxes = Array.from(this.right.querySelectorAll<HTMLElement>(".panel-box"));
+      const order = boxes.map((b) => b.dataset.panelId ?? "").filter(Boolean);
+      if (order.length === this.state.panels.length) {
+        this.state.panels = order;
+        void this.savePanelSettings();
+      }
+    });
 
     main.append(this.toolrail, center, this.right);
     this.root.append(this.menubarSlot, main);
@@ -314,28 +362,40 @@ export class App implements AppLike {
     }
 
     this.right.innerHTML = "";
-    const mk = () => {
-      const d = document.createElement("div");
-      d.className = "panel-box";
-      this.right.appendChild(d);
-      return d;
+    const defs: Record<string, (box: HTMLElement) => void> = {
+      nav: (b) => {
+        this.navPanel = new NavigatorPanel(b, this);
+      },
+      theme: (b) => {
+        this.themePanel = new ThemePanel(b, this);
+      },
+      color: (b) => {
+        this.colorPanel = new ColorPanel(b, this);
+      },
+      brush: (b) => {
+        this.brushPanel = new BrushPanel(b, this);
+      },
+      layers: (b) => {
+        this.layersPanel = new LayersPanel(b, this);
+      },
+      history: (b) => {
+        this.historyPanel = new HistoryPanel(b, this);
+      },
+      api: (b) => {
+        void new ApiPanel(b, this);
+      },
     };
-    const colorBox = mk();
-    const brushBox = mk();
-    const layersBox = mk();
-    const historyBox = mk();
-    const apiBox = mk();
-    const navBox = mk();
-    this.navPanel = new NavigatorPanel(navBox, this);
-    const themeBox = mk();
-    this.themePanel = new ThemePanel(themeBox, this);
-    this.colorPanel = new ColorPanel(colorBox, this);
-    this.brushPanel = new BrushPanel(brushBox, this);
-    this.layersPanel = new LayersPanel(layersBox, this);
-    this.historyPanel = new HistoryPanel(historyBox, this);
-    void new ApiPanel(apiBox, this);
-    this.right.insertBefore(navBox, colorBox);
-    this.right.insertBefore(themeBox, navBox);
+    for (const id of this.state.panels) {
+      const box = document.createElement("div");
+      box.className = "panel-box";
+      box.dataset.panelId = id;
+      this.right.appendChild(box);
+      const mk = defs[id];
+      if (mk) {
+        mk(box);
+        this.decoratePanel(box, id);
+      }
+    }
 
     this.overlayCanvas.style.cursor = this.activeTool.cursor;
     this.statusTool.textContent = tl(`tool.${this.activeTool.id}`);
@@ -345,6 +405,87 @@ export class App implements AppLike {
   private buildMenuBar(): void {
     this.menubarSlot.innerHTML = "";
     new MenuBar(this.menubarSlot, this.buildMenus());
+  }
+
+  /** 面板装饰：折叠按钮 + 拖拽手柄 + 主体包裹 */
+  private decoratePanel(box: HTMLElement, id: string): void {
+    const head = box.querySelector<HTMLElement>(".panel-head");
+    if (!head) return;
+    const collapse = document.createElement("button");
+    collapse.className = "panel-collapse";
+    collapse.addEventListener("click", () => {
+      this.state.panelCollapsed[id] = !this.state.panelCollapsed[id];
+      this.applyPanelCollapse(box, id);
+      void this.savePanelSettings();
+    });
+    head.prepend(collapse);
+    const grip = document.createElement("span");
+    grip.className = "panel-grip";
+    grip.textContent = "⋮⋮";
+    grip.draggable = true;
+    grip.addEventListener("dragstart", (e) => {
+      box.classList.add("panel-dragging");
+      e.dataTransfer?.setData("text/plain", id);
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+    });
+    grip.addEventListener("dragend", () => box.classList.remove("panel-dragging"));
+    head.appendChild(grip);
+    const body = document.createElement("div");
+    body.className = "panel-body";
+    while (box.children.length > 1) {
+      body.appendChild(box.children[1]);
+    }
+    box.appendChild(body);
+    this.applyPanelCollapse(box, id);
+  }
+
+  private applyPanelCollapse(box: HTMLElement, id: string): void {
+    const collapsed = Boolean(this.state.panelCollapsed[id]);
+    const body = box.querySelector<HTMLElement>(".panel-body");
+    const btn = box.querySelector<HTMLElement>(".panel-collapse");
+    if (body) body.style.display = collapsed ? "none" : "";
+    if (btn) btn.textContent = collapsed ? "▸" : "▾";
+  }
+
+  togglePanel(id: string): void {
+    const i = this.state.panels.indexOf(id);
+    if (i >= 0) {
+      if (this.state.panels.length <= 1) return;
+      this.state.panels = this.state.panels.filter((p) => p !== id);
+    } else {
+      this.state.panels = [...this.state.panels, id];
+    }
+    void this.savePanelSettings();
+    this.buildChrome();
+    this.refreshPanels();
+  }
+
+  private applyRightWidth(): void {
+    this.right.style.width = this.state.rightWidth + "px";
+  }
+
+  private async savePanelSettings(): Promise<void> {
+    const s = await this.readAppSettings();
+    s.panels = this.state.panels;
+    s.panelCollapsed = this.state.panelCollapsed;
+    s.rightWidth = this.state.rightWidth;
+    await this.writeAppSettings(s);
+  }
+
+  private async loadPanels(): Promise<void> {
+    const s = await this.readAppSettings();
+    if (Array.isArray(s.panels) && s.panels.length > 0) {
+      this.state.panels = s.panels as string[];
+    }
+    if (s.panelCollapsed && typeof s.panelCollapsed === "object") {
+      this.state.panelCollapsed = s.panelCollapsed as Record<string, boolean>;
+    }
+    if (typeof s.rightWidth === "number" && s.rightWidth >= 180 && s.rightWidth <= 420) {
+      this.state.rightWidth = s.rightWidth;
+    }
+    this.applyRightWidth();
+    this.buildChrome();
+    this.refreshPanels();
   }
 
   private buildRecentEntries(): (MenuEntry | "sep")[] {
@@ -1224,6 +1365,49 @@ export class App implements AppLike {
           { key: "out", label: t("view.zoomOut"), shortcut: "-", action: () => this.zoomCenter(0.8) },
           { key: "actual", label: t("view.actual"), action: () => this.zoomActual() },
           { key: "fit", label: t("view.fit"), shortcut: "Ctrl+0", action: () => this.viewport.fit() },
+          "sep",
+          {
+            key: "pnl-nav",
+            label: t("nav.title"),
+            checked: this.state.panels.includes("nav"),
+            action: () => this.togglePanel("nav"),
+          },
+          {
+            key: "pnl-theme",
+            label: t("theme.title"),
+            checked: this.state.panels.includes("theme"),
+            action: () => this.togglePanel("theme"),
+          },
+          {
+            key: "pnl-color",
+            label: t("panel.color"),
+            checked: this.state.panels.includes("color"),
+            action: () => this.togglePanel("color"),
+          },
+          {
+            key: "pnl-brush",
+            label: t("panel.brush"),
+            checked: this.state.panels.includes("brush"),
+            action: () => this.togglePanel("brush"),
+          },
+          {
+            key: "pnl-layers",
+            label: t("panel.layers"),
+            checked: this.state.panels.includes("layers"),
+            action: () => this.togglePanel("layers"),
+          },
+          {
+            key: "pnl-history",
+            label: t("panel.history"),
+            checked: this.state.panels.includes("history"),
+            action: () => this.togglePanel("history"),
+          },
+          {
+            key: "pnl-api",
+            label: t("panel.api"),
+            checked: this.state.panels.includes("api"),
+            action: () => this.togglePanel("api"),
+          },
         ],
       },
       {
