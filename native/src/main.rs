@@ -146,6 +146,7 @@ struct App {
     stroke_base: Option<Raster>,
     stroke_above: Option<Raster>,
     stroke_out: Option<Raster>,
+    stroke_merged: Option<Raster>,
     stroke_rx: u32,
     stroke_ry: u32,
     stroke_idx: usize,
@@ -487,6 +488,7 @@ impl App {
             stroke_base: None,
             stroke_above: None,
             stroke_out: None,
+            stroke_merged: None,
             stroke_rx: 1,
             stroke_ry: 1,
             stroke_idx: usize::MAX,
@@ -685,6 +687,7 @@ impl App {
             stroke_base: None,
             stroke_above: None,
             stroke_out: None,
+            stroke_merged: None,
             stroke_rx: 1,
             stroke_ry: 1,
             stroke_idx: usize::MAX,
@@ -856,6 +859,7 @@ impl App {
         self.stroke_base = None;
         self.stroke_above = None;
         self.stroke_out = None;
+        self.stroke_merged = None;
         self.stroke_idx = usize::MAX;
         self.stroke_pts_total = 1;
         self.eng.history.cancel();
@@ -968,32 +972,53 @@ impl App {
                 rx,
                 ry,
             );
+            // 全图合成快照（含活动层现有内容）——预览底衬
+            let mut merged = Raster::new(sw, sh);
+            self.eng.doc.composite_range_scaled_into(
+                0,
+                self.eng.doc.layers.len(),
+                &mut merged,
+                rx,
+                ry,
+            );
             self.stroke_above_empty = !above.px.chunks_exact(4).any(|p| p[3] > 0);
             self.stroke_base = Some(base);
             self.stroke_above = Some(above);
             self.stroke_out = Some(Raster::new(sw, sh));
+            self.stroke_merged = Some(merged);
             self.stroke_rx = rx;
             self.stroke_ry = ry;
             self.stroke_idx = idx;
         }
         {
-            let Some(base) = &self.stroke_base else { return };
+            let Some(merged) = &self.stroke_merged else { return };
             let Some(above) = &self.stroke_above else { return };
             let Some(out) = &mut self.stroke_out else { return };
-            let base_px = &base.px;
             let rx = self.stroke_rx;
             let ry = self.stroke_ry;
             let w2 = out.w as usize;
             let h2 = out.h as usize;
             let t_copy = std::time::Instant::now();
-            out.px.copy_from_slice(base_px);
+            // 底衬 = 全图合成快照（保持活动层现有内容）
+            out.px.copy_from_slice(&merged.px);
             self.copy_ms = t_copy.elapsed().as_secs_f32() * 1000.0;
             let t_blend = std::time::Instant::now();
-            // 区域（缩放后半分辨率网格）：只混合笔迹包围盒
+            // 区域（缩放后半分辨率网格）：用 base 重建区域 → 活动层 → above
             let bx0 = (bbox[0].max(0) as u32) / rx;
             let by0 = (bbox[1].max(0) as u32) / ry;
             let bx1 = (((bbox[2].max(0) as u32) / rx) + 2).min(out.w);
             let by1 = (((bbox[3].max(0) as u32) / ry) + 2).min(out.h);
+            if let Some(base) = &self.stroke_base {
+                if base.px.len() == out.px.len() {
+                    for y in by0..by1 {
+                        let row = (y as usize) * w2;
+                        for x in bx0..bx1 {
+                            let i = (row + x as usize) * 4;
+                            out.px[i..i + 4].copy_from_slice(&base.px[i..i + 4]);
+                        }
+                    }
+                }
+            }
             if let Some(l) = self.eng.doc.layers.get(idx) {
                 if l.visible {
                     mengaying_engine::composite::over_raster_sampled_region(
@@ -2458,6 +2483,37 @@ impl eframe::App for App {
         // 每 3 秒写性能日志
         if self.perf_log_t.elapsed() > std::time::Duration::from_secs(3) {
             self.perf_log_t = std::time::Instant::now();
+            let _ = std::fs::write(
+                "F:\\temp\\native-layers.log",
+                {
+                    let mut s = String::new();
+                    for (i, l) in self.eng.doc.layers.iter().enumerate() {
+                        let mut op = 0usize;
+                        let mut white = 0usize;
+                        let mut total = 0usize;
+                        let px = &l.raster.px;
+                        let mut k = 0usize;
+                        while k + 3 < px.len() {
+                            total += 1;
+                            if px[k + 3] > 0 {
+                                op += 1;
+                                if px[k] > 200 && px[k + 1] > 200 && px[k + 2] > 200 {
+                                    white += 1;
+                                }
+                            }
+                            k += 64; // 采样
+                        }
+                        let op_pct = if total > 0 { op * 100 / total } else { 0 };
+                        let white_pct = if op > 0 { white * 100 / op } else { 0 };
+                        s.push_str(&format!(
+                            "#{i} {} 可见{} 不透明{}% 其中白{}% 混合{:?} 透明{:.2}\n",
+                            l.name, l.visible, op_pct, white_pct, l.blend, l.opacity
+                        ));
+                    }
+                    s.push_str(&format!("活动层 {} 共 {} 层\n", self.active_layer, self.eng.doc.layers.len()));
+                    s
+                },
+            );
             let _ = std::fs::write(
                 "F:\\temp\\native-perf.log",
                 format!(
