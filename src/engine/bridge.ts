@@ -278,6 +278,18 @@ export class Engine {
     return this.u8.slice(ptr, ptr + len);
   }
 
+  /** 合成结果持久缓冲（复用，避免每帧大拷贝；仅限调用方同步消费） */
+  private compositeOut: Uint8Array = new Uint8Array(0);
+  composite(): Uint8Array {
+    if (this.ex.mya_composite(this.id, this.slot) !== 1) return this.compositeOut;
+    const { len, ptr } = this.readOut();
+    if (this.compositeOut.length !== len) {
+      this.compositeOut = new Uint8Array(len);
+    }
+    this.compositeOut.set(this.u8.subarray(ptr, ptr + len));
+    return this.compositeOut;
+  }
+
   // ---------- 文档 ----------
 
   docSize(): { w: number; h: number } {
@@ -425,9 +437,8 @@ export class Engine {
   }
 
   /** 合成结果（拷贝，安全持有） */
-  composite(): Uint8Array {
-    if (this.ex.mya_composite(this.id, this.slot) !== 1) return new Uint8Array(0);
-    return this.copyOut();
+  compositeReuse(): Uint8Array {
+    return this.composite();
   }
 
   // ---------- 画笔 ----------

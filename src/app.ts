@@ -575,20 +575,37 @@ export class App implements AppLike {
     }
   }
 
-  /** 导航器缩略图（仅在刷新时重建） */
+  /** 导航器缩略图（复用画布与 ImageData，节流更新） */
+  private navCanvas: HTMLCanvasElement | null = null;
+  private navCtx: CanvasRenderingContext2D | null = null;
+  private navImg: ImageData | null = null;
+  private navLast = 0;
+
   private buildNavThumb(): void {
     try {
       if (!this.compositeBuf.length) return;
-      const c = document.createElement("canvas");
-      c.width = this.docW;
-      c.height = this.docH;
-      c.getContext("2d")!.putImageData(
-        new ImageData(new Uint8ClampedArray(this.compositeBuf), this.docW, this.docH),
-        0,
-        0,
-      );
-      this.navThumb = c;
-      this.navPanel?.setThumb(c);
+      const w = this.docW;
+      const h = this.docH;
+      if (!this.navCanvas) {
+        this.navCanvas = document.createElement("canvas");
+        this.navCanvas.width = w;
+        this.navCanvas.height = h;
+        this.navCtx = this.navCanvas.getContext("2d")!;
+        this.navImg = this.navCtx.getImageData(0, 0, w, h);
+        this.navThumb = this.navCanvas;
+        this.navPanel?.setThumb(this.navCanvas);
+      } else if (this.navCanvas.width !== w || this.navCanvas.height !== h) {
+        this.navCanvas.width = w;
+        this.navCanvas.height = h;
+        this.navImg = this.navCtx!.getImageData(0, 0, w, h);
+      }
+      // 节流：笔画频繁时最多每 400ms 更新一次
+      const now = performance.now();
+      if (now - this.navLast < 400) return;
+      this.navLast = now;
+      this.navImg!.data.set(this.compositeBuf);
+      this.navCtx!.putImageData(this.navImg!, 0, 0);
+      this.navThumb = this.navCanvas;
     } catch {
       // 忽略
     }
