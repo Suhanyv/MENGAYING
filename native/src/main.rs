@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+mod pen;
+
 use eframe::egui;
 use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
 use mengaying_engine::document::Document;
@@ -109,8 +111,6 @@ struct App {
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
     // 抓手/空格
-    panning: bool,
-    last_pan: Option<egui::Pos2>,
     status: String,
     fitted: bool,
 }
@@ -141,6 +141,8 @@ impl App {
         let _ = loaded;
         cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // 数位板笔输入（压力/倾斜）
+        pen::install();
 
         let eng = Engine::new(1920, 1080, Rgba::WHITE);
         Self {
@@ -165,8 +167,6 @@ impl App {
             session: None,
             sel_start: None,
             sel_cur: None,
-            panning: false,
-            last_pan: None,
             status: "就绪".to_owned(),
             fitted: false,
         }
@@ -226,8 +226,6 @@ impl App {
             session: None,
             sel_start: None,
             sel_cur: None,
-            panning: false,
-            last_pan: None,
             status: "新建文档".to_owned(),
             fitted: false,
         };
@@ -331,16 +329,27 @@ impl App {
 
     // ---------- 笔画 ----------
 
+    /// 当前笔输入：(压力, 倾斜X, 倾斜Y)；鼠标/无笔 = (1.0, 0, 0)
+    fn pen_input(&self) -> (f32, f32, f32) {
+        let (active, s) = pen::sample();
+        if active && s.in_contact && s.pressure > 0.0 {
+            (s.pressure.clamp(0.02, 1.0), s.tilt_x, s.tilt_y)
+        } else {
+            (1.0, 0.0, 0.0)
+        }
+    }
+
     fn stroke_begin(&mut self, doc_pt: egui::Pos2) {
         let idx = self.active_layer;
         self.eng.history.cancel();
         self.eng.history.begin_layer(&self.eng.doc, idx);
+        let (pr, tx, ty) = self.pen_input();
         let pt = BrushPoint {
             x: doc_pt.x,
             y: doc_pt.y,
-            pressure: 1.0,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
+            pressure: pr,
+            tilt_x: tx,
+            tilt_y: ty,
         };
         let sess = StrokeSession::begin(self.brush_params(), pt, self.eng.brush_image.clone());
         self.session = Some((idx, sess));
@@ -348,6 +357,7 @@ impl App {
     }
 
     fn stroke_move(&mut self, doc_pt: egui::Pos2) {
+        let (pr, tx, ty) = self.pen_input();
         if let Some((idx, sess)) = &mut self.session {
             sess.append(
                 &mut self.eng.doc.layers[*idx].raster,
@@ -355,9 +365,9 @@ impl App {
                 &[BrushPoint {
                     x: doc_pt.x,
                     y: doc_pt.y,
-                    pressure: 1.0,
-                    tilt_x: 0.0,
-                    tilt_y: 0.0,
+                    pressure: pr,
+                    tilt_x: tx,
+                    tilt_y: ty,
                 }],
             );
             self.tex_dirty = true;
@@ -399,13 +409,17 @@ impl App {
             }
         }
 
-        // 平移（中键/右键拖动，或抓手工具主键）
+        // 平移（中键/右键拖动，或抓手工具主键，或按住空格拖主键）
+        let space = ui.input(|i| i.key_down(egui::Key::Space));
         let pan_btn = resp.dragged_by(egui::PointerButton::Middle)
             || resp.dragged_by(egui::PointerButton::Secondary)
-            || (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary));
+            || (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary))
+            || (space && resp.dragged_by(egui::PointerButton::Primary));
         if pan_btn {
             self.view.off += resp.drag_delta();
         }
+        // 空格按下时禁用工具主键操作
+        let primary_ok = !space;
 
         // 放大镜工具：点击放大，右键缩小
         if self.tool == Tool::Zoom {
@@ -434,7 +448,7 @@ impl App {
         let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
 
         // 画笔/橡皮
-        if matches!(self.tool, Tool::Brush | Tool::Eraser) {
+        if matches!(self.tool, Tool::Brush | Tool::Eraser) && primary_ok {
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(p) = hover {
                     self.stroke_begin(p);
@@ -458,7 +472,7 @@ impl App {
         }
 
         // 移动工具
-        if self.tool == Tool::Move {
+        if self.tool == Tool::Move && primary_ok {
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
                 self.drawing = true;
@@ -484,7 +498,7 @@ impl App {
         }
 
         // 油漆桶
-        if self.tool == Tool::Bucket {
+        if self.tool == Tool::Bucket && primary_ok {
             if resp.clicked_by(egui::PointerButton::Primary) {
                 if let Some(p) = hover {
                     self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
@@ -507,7 +521,7 @@ impl App {
         }
 
         // 矩形选区
-        if self.tool == Tool::RectSel {
+        if self.tool == Tool::RectSel && primary_ok {
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 self.sel_start = hover;
                 self.sel_cur = hover;
@@ -888,6 +902,14 @@ impl eframe::App for App {
                     if self.dirty { "● " } else { "" },
                     self.status
                 ));
+                let (pen_active, s) = pen::sample();
+                if pen_active {
+                    ui.separator();
+                    ui.label(format!(
+                        "笔: 压力 {:.2} · 倾斜 {:.0}°/{:.0}°",
+                        s.pressure, s.tilt_x, s.tilt_y
+                    ));
+                }
             });
         });
 
