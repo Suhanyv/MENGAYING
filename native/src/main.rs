@@ -154,6 +154,7 @@ struct App {
     status: String,
     fitted: bool,
     last_upload: std::time::Instant,
+    ink_last: Option<egui::Pos2>,
     // 自动保存
     data_dir: std::path::PathBuf,
     last_change: std::time::Instant,
@@ -207,7 +208,42 @@ impl App {
         }
         let _ = loaded;
         cc.egui_ctx.set_fonts(fonts);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        // 品牌化主题：深空蓝紫 + 圆角 + 定制控件样式
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(6.0, 7.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.slider_width = 140.0;
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = egui::Color32::from_rgb(21, 23, 33);
+        v.window_fill = egui::Color32::from_rgb(27, 29, 41);
+        v.faint_bg_color = egui::Color32::from_rgb(36, 39, 54);
+        v.extreme_bg_color = egui::Color32::from_rgb(15, 16, 23);
+        v.override_text_color = Some(egui::Color32::from_rgb(236, 239, 246));
+        v.selection.bg_fill = egui::Color32::from_rgb(118, 130, 235);
+        v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 162, 248));
+        v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 60, 80));
+        v.window_corner_radius = egui::CornerRadius::same(9);
+        v.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(50, 54, 72));
+        v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(32, 35, 48);
+        v.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 39, 54);
+        v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+        v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(42, 46, 62);
+        v.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 50, 68);
+        v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+        v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(84, 96, 160);
+        v.widgets.active.bg_fill = egui::Color32::from_rgb(84, 96, 160);
+        v.widgets.active.corner_radius = egui::CornerRadius::same(6);
+        v.widgets.open.bg_fill = egui::Color32::from_rgb(56, 60, 82);
+        style.visuals = v;
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles.insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Button, FontId::new(14.5, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
+        cc.egui_ctx.set_style(style);
+
         // 数位板笔输入（压力/倾斜）：窗口子类化，懒安装（首帧由 sample() 触发）
         pen::install();
 
@@ -255,7 +291,7 @@ impl App {
             show_feather: false,
             feather_r: 3.0,
             request_fit: false,
-            text_renderer: text::TextRenderer::system(),
+            text_renderer: None, // 懒加载（首次使用文字工具时加载字体）
             show_text: false,
             text_input: String::new(),
             text_size: 48.0,
@@ -263,6 +299,7 @@ impl App {
             status: "就绪".to_owned(),
             fitted: false,
             last_upload: std::time::Instant::now(),
+            ink_last: None,
             data_dir: data_dir(),
             last_change: std::time::Instant::now(),
             last_auto: std::time::Instant::now(),
@@ -355,7 +392,7 @@ impl App {
             show_feather: false,
             feather_r: 3.0,
             request_fit: false,
-            text_renderer: text::TextRenderer::system(),
+            text_renderer: None, // 懒加载（首次使用文字工具时加载字体）
             show_text: false,
             text_input: String::new(),
             text_size: 48.0,
@@ -363,6 +400,7 @@ impl App {
             status: "新建文档".to_owned(),
             fitted: false,
             last_upload: std::time::Instant::now(),
+            ink_last: None,
             data_dir: dd,
             last_change: std::time::Instant::now(),
             last_auto: std::time::Instant::now(),
@@ -495,6 +533,7 @@ impl App {
         let sess = StrokeSession::begin(self.brush_params(), pt, self.eng.brush_image.clone());
         self.session = Some((idx, sess));
         self.drawing = true;
+        self.ink_last = Some(doc_pt);
     }
 
     fn stroke_move(&mut self, doc_pt: egui::Pos2) {
@@ -524,6 +563,7 @@ impl App {
             self.refresh_composite();
         }
         self.drawing = false;
+        self.ink_last = None;
         self.last_change = std::time::Instant::now();
     }
 
@@ -559,6 +599,10 @@ impl App {
         if text.trim().is_empty() {
             self.status = "文字为空".to_owned();
             return;
+        }
+        // 字体懒加载
+        if self.text_renderer.is_none() {
+            self.text_renderer = text::TextRenderer::system();
         }
         let Some((r, origin)) = self
             .text_renderer
@@ -615,8 +659,8 @@ impl App {
     fn canvas_ui(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
-        // 底色
-        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 26, 34));
+        // 底色：深空渐变氛围
+        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 26, 36));
 
         let (doc_w, doc_h) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
         // 首帧适应窗口
@@ -658,10 +702,10 @@ impl App {
             }
         }
 
-        // 绘制文档（笔画期间节流到 ~30fps 上传，非笔画立即上传）
+        // 绘制文档（笔画期间节流到 ~60fps 上传，非笔画立即上传）
         if self.tex_dirty || self.tex.is_none() {
             let min_interval = if self.drawing {
-                std::time::Duration::from_millis(33)
+                std::time::Duration::from_millis(16)
             } else {
                 std::time::Duration::ZERO
             };
@@ -674,8 +718,18 @@ impl App {
             let top_left = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
             let bottom_right = self.view.doc_to_screen(egui::pos2(doc_w, doc_h));
             let img_rect = egui::Rect::from_two_pos(top_left, bottom_right);
+            // 画布投影 + 边框
+            let shadow = img_rect.translate(egui::vec2(2.0, 3.0));
+            ui.painter()
+                .rect_filled(shadow, 6.0, egui::Color32::from_black_alpha(90));
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             ui.painter().image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+            ui.painter().rect_stroke(
+                img_rect,
+                6.0,
+                egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92)),
+                egui::StrokeKind::Middle,
+            );
         }
 
         let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
@@ -695,6 +749,28 @@ impl App {
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
                 self.stroke_end();
+            }
+            // 即时墨线：上一采样点 → 当前指针（视觉零滞后，引擎随后追上）
+            if self.drawing {
+                if let (Some(prev), Some(p)) = (self.ink_last, hover) {
+                    if prev != p {
+                        let a = self.view.doc_to_screen(prev);
+                        let b = self.view.doc_to_screen(p);
+                        let w = (self.brush_size * self.view.scale).max(2.0);
+                        let bp = self.brush_params();
+                        let col = egui::Color32::from_rgba_unmultiplied(
+                            bp.color.r,
+                            bp.color.g,
+                            bp.color.b,
+                            200,
+                        );
+                        ui.painter()
+                            .line_segment([a, b], egui::Stroke::new(w, col));
+                    }
+                }
+                if let Some(p) = hover {
+                    self.ink_last = Some(p);
+                }
             }
             // 笔刷光标
             if let Some(p) = hover {
@@ -1036,11 +1112,22 @@ impl App {
         ];
         for (t, icon) in tools {
             let sel = self.tool == t;
-            if ui
-                .add_enabled(!sel, egui::Button::new(egui::RichText::new(icon).size(18.0)))
-                .on_hover_text(t.name())
-                .clicked()
-            {
+            let btn = egui::Button::new(egui::RichText::new(icon).size(18.0))
+                .fill(if sel {
+                    egui::Color32::from_rgb(96, 108, 220)
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if sel {
+                        egui::Color32::from_rgb(140, 152, 245)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    },
+                ))
+                .min_size(egui::vec2(34.0, 34.0));
+            if ui.add(btn).on_hover_text(t.name()).clicked() {
                 self.tool = t;
             }
         }
