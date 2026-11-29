@@ -137,6 +137,17 @@ impl Document {
         out
     }
 
+    /// 合成进复用缓冲（out 需为正确尺寸，内部先清零）
+    pub fn composite_range_into(&self, from: usize, to: usize, out: &mut Raster) {
+        out.px.fill(0);
+        let to = to.min(self.layers.len());
+        for l in &self.layers[from.min(self.layers.len())..to] {
+            if l.visible {
+                composite::over_layer(out, l);
+            }
+        }
+    }
+
     // ---------- 文本 ----------
 
     pub fn update_text_layer(

@@ -27,10 +27,31 @@ use crate::transform;
 use crate::types::{BlendMode, Rgba};
 use crate::Engine;
 
-/// 文档内容变化 → 版本号 +1，复合缓存失效
+/// 文档内容变化 → 版本号 +1，复合缓存失效（缓存光栅归还复用池）
 fn bump(eng: &mut Engine) {
     eng.doc_version = eng.doc_version.wrapping_add(1);
-    eng.comp_cache = None;
+    if let Some((_, _, b, a)) = eng.comp_cache.take() {
+        put_raster(&mut eng.raster_pool, b);
+        put_raster(&mut eng.raster_pool, a);
+    }
+}
+
+/// 从复用池取光栅（尺寸匹配则复用并清零）
+fn take_raster(pool: &mut Vec<Raster>, w: u32, h: u32) -> Raster {
+    if let Some(i) = pool.iter().position(|r| r.w == w && r.h == h) {
+        let mut r = pool.swap_remove(i);
+        r.px.fill(0);
+        r
+    } else {
+        Raster::new(w, h)
+    }
+}
+
+/// 归还光栅到复用池（上限 8 个，防止囤积）
+fn put_raster(pool: &mut Vec<Raster>, r: Raster) {
+    if pool.len() < 8 && r.w > 0 && r.h > 0 {
+        pool.push(r);
+    }
 }
 
 /// 确保复合拆分缓存有效（笔迹开始前调用，一次性成本）
@@ -41,8 +62,16 @@ fn ensure_comp_cache(eng: &mut Engine, idx: u32) {
     };
     if !ok {
         let idx = (idx as usize).min(eng.doc.layers.len().saturating_sub(1));
-        let base = eng.doc.composite_range(0, idx);
-        let above = eng.doc.composite_range(idx + 1, eng.doc.layers.len());
+        if let Some((_, _, b, a)) = eng.comp_cache.take() {
+            put_raster(&mut eng.raster_pool, b);
+            put_raster(&mut eng.raster_pool, a);
+        }
+        let (w, h) = (eng.doc.w, eng.doc.h);
+        let mut base = take_raster(&mut eng.raster_pool, w, h);
+        eng.doc.composite_range_into(0, idx, &mut base);
+        let mut above = take_raster(&mut eng.raster_pool, w, h);
+        eng.doc
+            .composite_range_into(idx + 1, eng.doc.layers.len(), &mut above);
         eng.comp_cache = Some((eng.doc_version, idx as u32, base, above));
     }
 }
@@ -667,10 +696,11 @@ pub extern "C" fn mya_layer_thumbnail(e: u32, idx: u32, max_side: u32, out: u32)
 #[no_mangle]
 pub extern "C" fn mya_composite(e: u32, out: u32) -> u32 {
     match with_engine(e, |eng| {
-        // 用拆分缓存：底层 ⊕ 活动层 ⊕ 上层，笔画期间避免全图重合成
+        // 用拆分缓存：底层 ⊕ 活动层 ⊕ 上层，笔画期间避免全图重合成（缓冲走复用池）
         let result = match &eng.comp_cache {
             Some((v, idx, base, above)) if *v == eng.doc_version => {
-                let mut o = base.clone();
+                let mut o = take_raster(&mut eng.raster_pool, eng.doc.w, eng.doc.h);
+                o.px.copy_from_slice(&base.px);
                 if let Some(l) = eng.doc.layers.get(*idx as usize) {
                     if l.visible {
                         composite::over_layer(&mut o, l);
@@ -680,18 +710,22 @@ pub extern "C" fn mya_composite(e: u32, out: u32) -> u32 {
                 o
             }
             _ => {
-                let r = eng.doc.composite();
+                let mut r = take_raster(&mut eng.raster_pool, eng.doc.w, eng.doc.h);
+                eng.doc.composite_range_into(0, eng.doc.layers.len(), &mut r);
                 // 无笔迹会话时缓存整幅结果（版本不变即可复用）
-                eng.comp_cache = Some((
-                    eng.doc_version,
-                    u32::MAX,
-                    Raster::new(r.w, r.h),
-                    r.clone(),
-                ));
+                let mut above = take_raster(&mut eng.raster_pool, eng.doc.w, eng.doc.h);
+                above.px.copy_from_slice(&r.px);
+                let base = take_raster(&mut eng.raster_pool, eng.doc.w, eng.doc.h);
+                if let Some((_, _, b, a)) = eng.comp_cache.take() {
+                    put_raster(&mut eng.raster_pool, b);
+                    put_raster(&mut eng.raster_pool, a);
+                }
+                eng.comp_cache = Some((eng.doc_version, u32::MAX, base, above));
                 r
             }
         };
-        eng.out_rgba = result;
+        let old = std::mem::replace(&mut eng.out_rgba, result);
+        put_raster(&mut eng.raster_pool, old);
         (eng.out_rgba.px.len(), eng.out_rgba.px.as_ptr() as u32)
     }) {
         Some((len, ptr)) => {

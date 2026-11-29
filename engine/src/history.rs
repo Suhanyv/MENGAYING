@@ -23,6 +23,7 @@ pub struct LayerMeta {
     pub visible: bool,
     pub opacity: f32,
     pub blend: BlendMode,
+    /// 仅存非空蒙版（空蒙版不入快照，省内存）
     pub mask: Option<Mask>,
     pub text: Option<TextMeta>,
 }
@@ -32,7 +33,8 @@ pub struct DocMeta {
     pub w: u32,
     pub h: u32,
     pub layers: Vec<LayerMeta>,
-    pub selection: Mask,
+    /// 仅存非空选区（空选区 = None，不入快照）
+    pub selection: Option<Mask>,
     pub sel_active: bool,
     pub next_id: u32,
 }
@@ -51,11 +53,15 @@ impl DocMeta {
                     visible: l.visible,
                     opacity: l.opacity,
                     blend: l.blend,
-                    mask: l.mask.clone(),
+                    mask: l.mask.as_ref().filter(|m| m.any()).cloned(),
                     text: l.text.clone(),
                 })
                 .collect(),
-            selection: doc.selection.clone(),
+            selection: if doc.selection.any() {
+                Some(doc.selection.clone())
+            } else {
+                None
+            },
             sel_active: doc.sel_active,
             next_id: doc.next_id,
         }
@@ -75,7 +81,10 @@ impl DocMeta {
             std::mem::take(&mut doc.layers).into_iter().map(|l| l.raster).collect();
         doc.w = self.w;
         doc.h = self.h;
-        doc.selection = self.selection.clone();
+        doc.selection = self
+            .selection
+            .clone()
+            .unwrap_or_else(|| Mask::new(self.w, self.h));
         doc.sel_active = self.sel_active;
         doc.next_id = self.next_id;
         doc.layers = self
@@ -84,7 +93,8 @@ impl DocMeta {
             .enumerate()
             .map(|(i, m)| {
                 let raster = if let Some(r) = old.get_mut(i) {
-                    std::mem::replace(r, Raster::new(self.w, self.h))
+                    // 零分配占位（旧光栅直接搬回，不再为每层新建 8MB）
+                    std::mem::replace(r, Raster::new(0, 0))
                 } else {
                     Raster::new(self.w, self.h)
                 };
@@ -105,7 +115,8 @@ impl DocMeta {
 
 #[derive(Clone)]
 enum EntryKind {
-    Full { before: Vec<u8>, after: Vec<u8> },
+    /// 全文档快照：只存 before；after 在撤销时从当前文档即时生成（内存减半）
+    Full { before: Vec<u8> },
     Layer {
         layer: usize,
         meta_before: Vec<u8>,
@@ -118,7 +129,7 @@ enum EntryKind {
 impl EntryKind {
     fn bytes(&self) -> usize {
         match self {
-            EntryKind::Full { before, after } => before.len() + after.len(),
+            EntryKind::Full { before } => before.len(),
             EntryKind::Layer {
                 meta_before,
                 meta_after,
@@ -148,6 +159,8 @@ pub struct History {
     pub max_steps: usize,
     max_bytes: usize,
     total_bytes: usize,
+    /// 提交时解码 before 快照的持久草稿缓冲（复用，避免每笔 8MB 分配）
+    scratch: Option<Raster>,
 }
 
 impl History {
@@ -159,6 +172,7 @@ impl History {
             max_steps: max_steps.max(1),
             max_bytes: 192 * 1024 * 1024,
             total_bytes: 0,
+            scratch: None,
         }
     }
 
@@ -195,7 +209,7 @@ impl History {
                 }
                 self.push(Entry {
                     label,
-                    kind: EntryKind::Full { before, after },
+                    kind: EntryKind::Full { before },
                 });
                 true
             }
@@ -208,26 +222,36 @@ impl History {
                     return false;
                 }
                 let meta_after = DocMeta::from_doc(doc).to_bytes();
-                let Some(before_px) = Raster::decode_rle(&rle_before) else {
-                    return false;
+                let (w, h) = (doc.w, doc.h);
+                // 持久草稿缓冲：解码 before 进复用区，原位 XOR 成 diff
+                let scratch = match &mut self.scratch {
+                    Some(s) => s,
+                    None => {
+                        self.scratch = Some(Raster::new(w, h));
+                        self.scratch.as_mut().unwrap()
+                    }
                 };
+                if scratch.w != w || scratch.h != h {
+                    *scratch = Raster::new(w, h);
+                }
+                if !Raster::decode_rle_into(&rle_before, scratch) {
+                    return false;
+                }
                 let after_raw = &doc.layers[layer].raster.px;
-                if before_px.px.len() != after_raw.len() {
+                if scratch.px.len() != after_raw.len() {
                     return false;
                 }
-                let mut diff = vec![0u8; after_raw.len()];
+                let mut changed = meta_before != meta_after;
                 for i in 0..after_raw.len() {
-                    diff[i] = before_px.px[i] ^ after_raw[i];
+                    scratch.px[i] ^= after_raw[i];
+                    if scratch.px[i] != 0 {
+                        changed = true;
+                    }
                 }
-                if meta_before == meta_after && !diff.iter().any(|&b| b != 0) {
+                if !changed {
                     return false;
                 }
-                let diff_raster = Raster {
-                    w: before_px.w,
-                    h: before_px.h,
-                    px: diff,
-                };
-                let diff_rle = diff_raster.encode_rle();
+                let diff_rle = scratch.encode_rle();
                 self.push(Entry {
                     label,
                     kind: EntryKind::Layer {
@@ -290,9 +314,15 @@ impl History {
         };
         self.total_bytes -= e.kind.bytes();
         if e.apply_before(doc) {
-            // XOR 对称：同一条目直接入重做栈
-            self.total_bytes += e.kind.bytes();
-            self.redo.push(e);
+            // 入重做栈：Full 用当前文档即时生成 after；Layer 的 XOR 对称直接复用
+            let kind = match &e.kind {
+                EntryKind::Full { .. } => EntryKind::Full {
+                    before: doc.to_bytes(),
+                },
+                EntryKind::Layer { .. } => e.kind.clone(),
+            };
+            self.total_bytes += kind.bytes();
+            self.redo.push(Entry { label: e.label, kind });
             if self.redo.len() > self.max_steps {
                 self.total_bytes -= self.redo[0].kind.bytes();
                 self.redo.remove(0);
@@ -309,8 +339,14 @@ impl History {
         };
         self.total_bytes -= e.kind.bytes();
         if e.apply_after(doc) {
-            self.total_bytes += e.kind.bytes();
-            self.undo.push(e);
+            let kind = match &e.kind {
+                EntryKind::Full { .. } => EntryKind::Full {
+                    before: doc.to_bytes(),
+                },
+                EntryKind::Layer { .. } => e.kind.clone(),
+            };
+            self.total_bytes += kind.bytes();
+            self.undo.push(Entry { label: e.label, kind });
             if self.undo.len() > self.max_steps {
                 self.total_bytes -= self.undo[0].kind.bytes();
                 self.undo.remove(0);
@@ -377,7 +413,7 @@ impl Entry {
 
     fn apply_before(&self, doc: &mut Document) -> bool {
         match &self.kind {
-            EntryKind::Full { before, .. } => {
+            EntryKind::Full { before } => {
                 if let Some(mut restored) = Document::from_bytes(before) {
                     std::mem::swap(doc, &mut restored);
                     true
@@ -401,8 +437,8 @@ impl Entry {
 
     fn apply_after(&self, doc: &mut Document) -> bool {
         match &self.kind {
-            EntryKind::Full { after, .. } => {
-                if let Some(mut restored) = Document::from_bytes(after) {
+            EntryKind::Full { before } => {
+                if let Some(mut restored) = Document::from_bytes(before) {
                     std::mem::swap(doc, &mut restored);
                     true
                 } else {

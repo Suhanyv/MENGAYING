@@ -48,6 +48,8 @@ pub struct Engine {
     pub comp_cache: Option<(u64, u32, raster::Raster, raster::Raster)>,
     /// 自定义笔触图像 (w, h, rgba)
     pub brush_image: Option<(u32, u32, Vec<u8>)>,
+    /// 光栅复用池（复合中间结果，避免反复大分配导致 WASM 内存只增不减）
+    pub raster_pool: Vec<raster::Raster>,
 }
 
 impl Engine {
@@ -71,14 +73,15 @@ impl Engine {
             doc_version: 0,
             comp_cache: None,
             brush_image: None,
+            raster_pool: Vec::new(),
         }
     }
 
     /// 刷新复合缓存并返回引用
     pub fn refresh_composite(&mut self) -> &raster::Raster {
-        self.out_rgba = self.doc.composite();
-        &self.out_rgba
-    }
+        self.doc
+            .composite_range_into(0, self.doc.layers.len(), &mut self.out_rgba);
+        &self.out_rgba    }
 
     /// 加载工程后重置导出缓冲尺寸
     pub fn reset_buffers(&mut self) {
