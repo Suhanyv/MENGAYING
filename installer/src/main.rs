@@ -128,7 +128,7 @@ impl eframe::App for Installer {
                     ui.label("欢迎使用 MENGAYING 绘画软件安装向导。");
                     ui.add_space(8.0);
                     ui.label("· 原生 Windows 程序（非网页壳），启动快、笔画丝滑");
-                    ui.label("· 安装包 / 卸载程序自动创建");
+                    ui.label("· 安装后自动创建桌面快捷方式与卸载程序");
                     ui.label("· 安装位置可自选（默认在用户目录，无需管理员权限）");
                     ui.add_space(16.0);
                     ui.label(egui::RichText::new(format!(
