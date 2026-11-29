@@ -156,6 +156,7 @@ struct App {
     fitted: bool,
     last_upload: std::time::Instant,
     ink_last: Option<egui::Pos2>,
+    checker_tex: Option<egui::TextureHandle>,
     // 自动保存
     data_dir: std::path::PathBuf,
     last_change: std::time::Instant,
@@ -167,6 +168,18 @@ struct App {
 
 fn next_id(doc: &Document) -> u32 {
     doc.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1
+}
+
+/// 竖向渐变（顶点色插值）
+fn paint_gradient(p: &egui::Painter, rect: egui::Rect, top: egui::Color32, bottom: egui::Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
 }
 
 /// 数据目录：优先 F:\MENGAYINGData，无 F 盘回退 %LOCALAPPDATA%\MENGAYING
@@ -301,6 +314,7 @@ impl App {
             fitted: false,
             last_upload: std::time::Instant::now(),
             ink_last: None,
+            checker_tex: None,
             data_dir: data_dir(),
             last_change: std::time::Instant::now(),
             last_auto: std::time::Instant::now(),
@@ -343,6 +357,20 @@ impl App {
             }
         }
         self.tex_dirty = false;
+        // 棋盘格纹理（透明区域显示用）
+        if self.checker_tex.is_none() {
+            let s = 32usize;
+            let mut px = Vec::with_capacity(s * s);
+            for y in 0..s {
+                for x in 0..s {
+                    let dark = (x / 8 + y / 8) % 2 == 0;
+                    let v = if dark { 118 } else { 158 };
+                    px.push(egui::Color32::from_rgb(v, v, v));
+                }
+            }
+            let ci = egui::ColorImage { size: [s, s], pixels: px };
+            self.checker_tex = Some(ctx.load_texture("checker", ci, egui::TextureOptions::NEAREST));
+        }
     }
 
     // ---------- 文档操作 ----------
@@ -402,6 +430,7 @@ impl App {
             fitted: false,
             last_upload: std::time::Instant::now(),
             ink_last: None,
+            checker_tex: None,
             data_dir: dd,
             last_change: std::time::Instant::now(),
             last_auto: std::time::Instant::now(),
@@ -660,8 +689,13 @@ impl App {
     fn canvas_ui(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
-        // 底色：深空渐变氛围
-        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 26, 36));
+        // 底色：竖向渐变（替代纯黑）
+        paint_gradient(
+            ui.painter(),
+            rect,
+            egui::Color32::from_rgb(52, 58, 78),
+            egui::Color32::from_rgb(24, 26, 37),
+        );
 
         let (doc_w, doc_h) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
         // 首帧适应窗口
@@ -719,10 +753,32 @@ impl App {
             let top_left = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
             let bottom_right = self.view.doc_to_screen(egui::pos2(doc_w, doc_h));
             let img_rect = egui::Rect::from_two_pos(top_left, bottom_right);
-            // 画布投影 + 边框
+            // 画布投影
             let shadow = img_rect.translate(egui::vec2(2.0, 3.0));
             ui.painter()
                 .rect_filled(shadow, 6.0, egui::Color32::from_black_alpha(90));
+            // 透明区域棋盘格（裁剪到文档范围，屏幕固定 32px 瓦片）
+            if let Some(ct) = &self.checker_tex {
+                let clipped = ui.painter().with_clip_rect(img_rect);
+                let mut y = img_rect.top().floor();
+                while y < img_rect.bottom() {
+                    let mut x = img_rect.left().floor();
+                    while x < img_rect.right() {
+                        let tile = egui::Rect::from_min_size(
+                            egui::pos2(x, y),
+                            egui::vec2(32.0, 32.0),
+                        );
+                        clipped.image(
+                            ct.id(),
+                            tile,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        x += 32.0;
+                    }
+                    y += 32.0;
+                }
+            }
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             ui.painter().image(tex.id(), img_rect, uv, egui::Color32::WHITE);
             ui.painter().rect_stroke(
