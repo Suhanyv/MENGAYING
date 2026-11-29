@@ -7,6 +7,9 @@ edition = "2021"
 name = "mengaying-native"
 path = "src/main.rs"
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 mengaying-engine = { path = "../engine" }
 eframe = "0.31"

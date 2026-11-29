@@ -3222,6 +3222,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "eframe",
+ "embed-resource",
  "mengaying-engine",
  "rfd 0.15.4",
  "windows-sys 0.59.0",
