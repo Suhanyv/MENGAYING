@@ -176,20 +176,42 @@ pub fn over_raster_region(
                 continue;
             }
             let b = dst.get(x, y);
+            // 快路径：源与目标都完全不透明 → 无需除法
+            if s.a == 255 && b.a == 255 {
+                if matches!(mode, BlendMode::Normal) {
+                    dst.set(x, y, s);
+                } else {
+                    let c = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let (cbr, cbg, cbb) = (b.r as f32 / 255.0, b.g as f32 / 255.0, b.b as f32 / 255.0);
+                    let (csr, csg, csb) = (s.r as f32 / 255.0, s.g as f32 / 255.0, s.b as f32 / 255.0);
+                    dst.set(
+                        x,
+                        y,
+                        Rgba::new(
+                            c(blend(mode, cbr, csr)),
+                            c(blend(mode, cbg, csg)),
+                            c(blend(mode, cbb, csb)),
+                            255,
+                        ),
+                    );
+                }
+                continue;
+            }
             let ba = b.a as f32 / 255.0;
             let ao = sa + ba * (1.0 - sa);
             if ao <= 0.0 {
                 dst.set(x, y, Rgba::TRANSPARENT);
                 continue;
             }
+            let inv = 1.0 / ao;
             let (cbr, cbg, cbb) = (b.r as f32 / 255.0, b.g as f32 / 255.0, b.b as f32 / 255.0);
             let (csr, csg, csb) = (s.r as f32 / 255.0, s.g as f32 / 255.0, s.b as f32 / 255.0);
             let br = blend(mode, cbr, csr);
             let bg = blend(mode, cbg, csg);
             let bb = blend(mode, cbb, csb);
-            let or = (sa * (1.0 - ba) * csr + ba * (1.0 - sa) * cbr + sa * ba * br) / ao;
-            let og = (sa * (1.0 - ba) * csg + ba * (1.0 - sa) * cbg + sa * ba * bg) / ao;
-            let ob = (sa * (1.0 - ba) * csb + ba * (1.0 - sa) * cbb + sa * ba * bb) / ao;
+            let or = (sa * (1.0 - ba) * csr + ba * (1.0 - sa) * cbr + sa * ba * br) * inv;
+            let og = (sa * (1.0 - ba) * csg + ba * (1.0 - sa) * cbg + sa * ba * bg) * inv;
+            let ob = (sa * (1.0 - ba) * csb + ba * (1.0 - sa) * cbb + sa * ba * bb) * inv;
             let c = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
             dst.set(x, y, Rgba::new(c(or), c(og), c(ob), c(ao)));
         }
@@ -247,20 +269,42 @@ pub fn over_raster_sampled(
                 continue;
             }
             let b = dst.get(x, y);
+            // 快路径：源与目标都完全不透明 → 无需除法
+            if s.a == 255 && b.a == 255 {
+                if matches!(mode, BlendMode::Normal) {
+                    dst.set(x, y, s);
+                } else {
+                    let c = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let (cbr, cbg, cbb) = (b.r as f32 / 255.0, b.g as f32 / 255.0, b.b as f32 / 255.0);
+                    let (csr, csg, csb) = (s.r as f32 / 255.0, s.g as f32 / 255.0, s.b as f32 / 255.0);
+                    dst.set(
+                        x,
+                        y,
+                        Rgba::new(
+                            c(blend(mode, cbr, csr)),
+                            c(blend(mode, cbg, csg)),
+                            c(blend(mode, cbb, csb)),
+                            255,
+                        ),
+                    );
+                }
+                continue;
+            }
             let ba = b.a as f32 / 255.0;
             let ao = sa + ba * (1.0 - sa);
             if ao <= 0.0 {
                 dst.set(x, y, Rgba::TRANSPARENT);
                 continue;
             }
+            let inv = 1.0 / ao;
             let (cbr, cbg, cbb) = (b.r as f32 / 255.0, b.g as f32 / 255.0, b.b as f32 / 255.0);
             let (csr, csg, csb) = (s.r as f32 / 255.0, s.g as f32 / 255.0, s.b as f32 / 255.0);
             let br = blend(mode, cbr, csr);
             let bg = blend(mode, cbg, csg);
             let bb = blend(mode, cbb, csb);
-            let or = (sa * (1.0 - ba) * csr + ba * (1.0 - sa) * cbr + sa * ba * br) / ao;
-            let og = (sa * (1.0 - ba) * csg + ba * (1.0 - sa) * cbg + sa * ba * bg) / ao;
-            let ob = (sa * (1.0 - ba) * csb + ba * (1.0 - sa) * cbb + sa * ba * bb) / ao;
+            let or = (sa * (1.0 - ba) * csr + ba * (1.0 - sa) * cbr + sa * ba * br) * inv;
+            let og = (sa * (1.0 - ba) * csg + ba * (1.0 - sa) * cbg + sa * ba * bg) * inv;
+            let ob = (sa * (1.0 - ba) * csb + ba * (1.0 - sa) * cbb + sa * ba * bb) * inv;
             let c = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
             dst.set(x, y, Rgba::new(c(or), c(og), c(ob), c(ao)));
         }

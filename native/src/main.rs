@@ -216,6 +216,9 @@ struct App {
     perf_log_t: std::time::Instant,
     split_rebuild_ms: f32,
     region_loop_ms: f32,
+    copy_ms: f32,
+    blend_ms: f32,
+    up_ms: f32,
     // 笔划统计（诊断）
     stroke_pts_total: usize,
     strokes_done: usize,
@@ -541,6 +544,9 @@ impl App {
             perf_log_t: std::time::Instant::now(),
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
+            copy_ms: 0.0,
+            blend_ms: 0.0,
+            up_ms: 0.0,
             stroke_pts_total: 0,
             strokes_done: 0,
             last_stroke_pts: 0,
@@ -735,6 +741,9 @@ impl App {
             perf_log_t: std::time::Instant::now(),
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
+            copy_ms: 0.0,
+            blend_ms: 0.0,
+            up_ms: 0.0,
             stroke_pts_total: 0,
             strokes_done: 0,
             last_stroke_pts: 0,
@@ -963,12 +972,15 @@ impl App {
             let Some(above) = &self.stroke_above else { return };
             let Some(out) = &mut self.stroke_out else { return };
             let base_px = &base.px;
-            let above_px = above.px.clone();
+            let above_px = &above.px;
             let rx = self.stroke_rx;
             let ry = self.stroke_ry;
             let w2 = out.w as usize;
             let h2 = out.h as usize;
+            let t_copy = std::time::Instant::now();
             out.px.copy_from_slice(base_px);
+            self.copy_ms = t_copy.elapsed().as_secs_f32() * 1000.0;
+            let t_blend = std::time::Instant::now();
             if let Some(l) = self.eng.doc.layers.get(idx) {
                 if l.visible {
                     mengaying_engine::composite::over_raster_sampled(
@@ -982,13 +994,11 @@ impl App {
                     );
                 }
             }
-            let above_ref = &above_px;
-            // above 已是同网格尺寸，按 1:1 叠加
             {
                 let above_raster = Raster {
                     w: out.w,
                     h: out.h,
-                    px: above_ref.clone(),
+                    px: above_px.clone(),
                 };
                 mengaying_engine::composite::over_raster(
                     out,
@@ -998,6 +1008,8 @@ impl App {
                     None,
                 );
             }
+            self.blend_ms = t_blend.elapsed().as_secs_f32() * 1000.0;
+            let t_up = std::time::Instant::now();
             let mut pixels: Vec<egui::Color32> = Vec::with_capacity(w2 * h2);
             for i in 0..w2 * h2 {
                 let p = i * 4;
@@ -1017,6 +1029,7 @@ impl App {
                     egui::TextureOptions::LINEAR,
                 );
             }
+            self.up_ms = t_up.elapsed().as_secs_f32() * 1000.0;
         }
         self.last_comp_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
@@ -2430,13 +2443,12 @@ impl eframe::App for App {
             let _ = std::fs::write(
                 "F:\\temp\\native-perf.log",
                 format!(
-                    "帧 {:.1}ms (峰值 {:.1}) · 合成 {:.1}ms · 区域 {:.1}ms · 重建 {:.1}ms · 上传 {:.1}ms · 作画 {} · 笔画 {}/末笔{}点",
+                    "帧 {:.1}ms · 合成 {:.1}ms (复制{:.1}/混合{:.1}/上传{:.1}) · 作画 {} · 笔画 {}/末笔{}点",
                     self.last_frame_ms,
-                    self.perf_max_ms,
                     self.last_comp_ms,
-                    self.region_loop_ms,
-                    self.split_rebuild_ms,
-                    self.last_upload_ms,
+                    self.copy_ms,
+                    self.blend_ms,
+                    self.up_ms,
                     self.drawing,
                     self.strokes_done,
                     self.last_stroke_pts
