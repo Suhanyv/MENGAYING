@@ -205,6 +205,8 @@ struct App {
     last_upload_ms: f32,
     perf_max_ms: f32,
     perf_log_t: std::time::Instant,
+    split_rebuild_ms: f32,
+    region_loop_ms: f32,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -517,6 +519,8 @@ impl App {
             last_upload_ms: 0.0,
             perf_max_ms: 0.0,
             perf_log_t: std::time::Instant::now(),
+            split_rebuild_ms: 0.0,
+            region_loop_ms: 0.0,
         }
     }
 
@@ -544,9 +548,8 @@ impl App {
     }
 
     /// 笔画期间实时合成：拆分缓存（底层 ⊕ 活动层 ⊕ 上层），每帧仅混合活动层
-    fn refresh_split(&mut self, idx: usize) {
-        let t0 = std::time::Instant::now();
-        let (w, h) = (self.eng.doc.w, self.eng.doc.h);
+    /// 确保拆分缓存（只构建，不做全帧混合；区域路径用）
+    fn ensure_split_cache(&mut self, idx: usize) {
         let valid = self
             .eng
             .comp_cache
@@ -554,6 +557,8 @@ impl App {
             .map(|(v, i, _, _)| *v == self.eng.doc_version && *i == idx as u32)
             .unwrap_or(false);
         if !valid {
+            let rt = std::time::Instant::now();
+            let (w, h) = (self.eng.doc.w, self.eng.doc.h);
             let mut base = Raster::new(w, h);
             self.eng.doc.composite_range_into(0, idx, &mut base);
             let mut above = Raster::new(w, h);
@@ -561,7 +566,13 @@ impl App {
                 .doc
                 .composite_range_into(idx + 1, self.eng.doc.layers.len(), &mut above);
             self.eng.comp_cache = Some((self.eng.doc_version, idx as u32, base, above));
+            self.split_rebuild_ms = rt.elapsed().as_secs_f32() * 1000.0;
         }
+    }
+
+    /// 全帧实时合成（移动工具等需要整幅更新的场景）
+    fn refresh_split(&mut self, idx: usize) {
+        self.ensure_split_cache(idx);
         if let Some((_, _, base, above)) = &self.eng.comp_cache {
             if self.eng.out_rgba.px.len() == base.px.len() {
                 self.eng.out_rgba.px.copy_from_slice(&base.px);
@@ -580,7 +591,6 @@ impl App {
             }
         }
         self.tex_dirty = true;
-        self.last_comp_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
     fn upload_tex(&mut self, ctx: &egui::Context) {
@@ -693,6 +703,8 @@ impl App {
             last_upload_ms: 0.0,
             perf_max_ms: 0.0,
             perf_log_t: std::time::Instant::now(),
+            split_rebuild_ms: 0.0,
+            region_loop_ms: 0.0,
         };
     }
 
@@ -812,7 +824,7 @@ impl App {
         self.stroke_bbox = None;
         self.grow_bbox(doc_pt.x, doc_pt.y);
         // 确保拆分缓存（首笔构建一次，跨笔复用）
-        self.refresh_split(idx);
+        self.ensure_split_cache(idx);
         // 立即显示起点
         if let Some(bbox) = self.stroke_bbox {
             self.refresh_split_region(idx, bbox);
@@ -870,7 +882,8 @@ impl App {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        self.refresh_split(idx);
+        self.ensure_split_cache(idx);
+        let t1 = std::time::Instant::now();
         if let Some((_, _, base, above)) = &self.eng.comp_cache {
             // 区域重建：base → 活动层 → above
             for y in y0..y1 {
@@ -902,6 +915,7 @@ impl App {
                 y1,
             );
         }
+        self.region_loop_ms = t1.elapsed().as_secs_f32() * 1000.0;
         // 局部纹理上传
         let rw = (x1 - x0) as usize;
         let rh = (y1 - y0) as usize;
@@ -2314,10 +2328,12 @@ impl eframe::App for App {
             let _ = std::fs::write(
                 "F:\\temp\\native-perf.log",
                 format!(
-                    "帧 {:.1}ms (峰值 {:.1}) · 合成 {:.1}ms · 上传 {:.1}ms · 作画 {}",
+                    "帧 {:.1}ms (峰值 {:.1}) · 合成 {:.1}ms · 区域 {:.1}ms · 重建 {:.1}ms · 上传 {:.1}ms · 作画 {}",
                     self.last_frame_ms,
                     self.perf_max_ms,
                     self.last_comp_ms,
+                    self.region_loop_ms,
+                    self.split_rebuild_ms,
                     self.last_upload_ms,
                     self.drawing
                 ),
