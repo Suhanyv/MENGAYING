@@ -1392,6 +1392,42 @@ impl App {
                 self.show_right = !self.show_right;
                 self.save_panels();
             }
+            if i.key_pressed(Key::F12) {
+                // 自测：引擎直绘圆（不经鼠标输入，验证渲染管线）
+                self.view = View {
+                    scale: 0.0,
+                    off: egui::Vec2::ZERO,
+                    rot: 0.0,
+                    pivot: self.view.pivot,
+                };
+                self.fitted = false;
+                let (cw, ch) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
+                let mut pts = Vec::new();
+                for k in 0..=120 {
+                    let a = k as f32 / 120.0 * std::f32::consts::PI * 2.0;
+                    pts.push(BrushPoint {
+                        x: cw / 2.0 + 150.0 * a.cos(),
+                        y: ch / 2.0 + 150.0 * a.sin(),
+                        pressure: 1.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                    });
+                }
+                self.eng.history.cancel();
+                self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
+                let params = self.brush_params();
+                mengaying_engine::brush::stroke(
+                    &mut self.eng.doc.layers[self.active_layer].raster,
+                    None,
+                    &pts,
+                    &params,
+                );
+                if self.eng.history.commit("自测圆".to_owned(), &self.eng.doc) {
+                    self.dirty = true;
+                }
+                self.refresh_composite();
+                self.status = "自测圆已绘制（F12）".to_owned();
+            }
             if i.key_pressed(Key::Delete) {
                 // 清除选区内容
                 if self.eng.doc.sel_active && self.eng.doc.selection.any() {
