@@ -10,8 +10,10 @@ mod pen;
 use eframe::egui;
 use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
 use mengaying_engine::document::Document;
+use mengaying_engine::filters;
 use mengaying_engine::history::History;
 use mengaying_engine::layer::Layer;
+use mengaying_engine::mask::Mask;
 use mengaying_engine::raster::Raster;
 use mengaying_engine::selection::{self, SelMode};
 use mengaying_engine::types::Rgba;
@@ -25,9 +27,12 @@ enum Tool {
     Eraser,
     Move,
     Bucket,
+    Gradient,
     Hand,
     Zoom,
     RectSel,
+    Eyedropper,
+    Shape,
 }
 
 impl Tool {
@@ -37,9 +42,12 @@ impl Tool {
             Tool::Eraser => "橡皮",
             Tool::Move => "移动",
             Tool::Bucket => "油漆桶",
+            Tool::Gradient => "渐变",
             Tool::Hand => "抓手",
             Tool::Zoom => "缩放",
             Tool::RectSel => "矩形选区",
+            Tool::Eyedropper => "吸管",
+            Tool::Shape => "形状",
         }
     }
 }
@@ -110,6 +118,29 @@ struct App {
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
+    // 形状/渐变拖拽
+    drag_start: Option<egui::Pos2>,
+    drag_cur: Option<egui::Pos2>,
+    shape_kind: u32,
+    shape_stroke: bool,
+    shape_fill: bool,
+    gradient_radial: bool,
+    // 对话框状态
+    show_resize: bool,
+    resize_w: u32,
+    resize_h: u32,
+    show_blur: bool,
+    blur_r: f32,
+    show_bc: bool,
+    bc_b: f32,
+    bc_c: f32,
+    show_hsl: bool,
+    hsl_h: f32,
+    hsl_s: f32,
+    hsl_l: f32,
+    show_feather: bool,
+    feather_r: f32,
+    request_fit: bool,
     // 抓手/空格
     status: String,
     fitted: bool,
@@ -167,6 +198,27 @@ impl App {
             session: None,
             sel_start: None,
             sel_cur: None,
+            drag_start: None,
+            drag_cur: None,
+            shape_kind: 1,
+            shape_stroke: true,
+            shape_fill: false,
+            gradient_radial: false,
+            show_resize: false,
+            resize_w: 0,
+            resize_h: 0,
+            show_blur: false,
+            blur_r: 5.0,
+            show_bc: false,
+            bc_b: 0.0,
+            bc_c: 0.0,
+            show_hsl: false,
+            hsl_h: 0.0,
+            hsl_s: 0.0,
+            hsl_l: 0.0,
+            show_feather: false,
+            feather_r: 3.0,
+            request_fit: false,
             status: "就绪".to_owned(),
             fitted: false,
         }
@@ -226,6 +278,27 @@ impl App {
             session: None,
             sel_start: None,
             sel_cur: None,
+            drag_start: None,
+            drag_cur: None,
+            shape_kind: 1,
+            shape_stroke: true,
+            shape_fill: false,
+            gradient_radial: false,
+            show_resize: false,
+            resize_w: 0,
+            resize_h: 0,
+            show_blur: false,
+            blur_r: 5.0,
+            show_bc: false,
+            bc_b: 0.0,
+            bc_c: 0.0,
+            show_hsl: false,
+            hsl_h: 0.0,
+            hsl_s: 0.0,
+            hsl_l: 0.0,
+            show_feather: false,
+            feather_r: 3.0,
+            request_fit: false,
             status: "新建文档".to_owned(),
             fitted: false,
         };
@@ -383,6 +456,31 @@ impl App {
             self.refresh_composite();
         }
         self.drawing = false;
+    }
+
+    /// 单图层操作（带历史提交）
+    fn layer_op(&mut self, name: &str, f: impl FnOnce(&mut Raster, Option<&Mask>)) {
+        self.eng.history.cancel();
+        self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
+        let idx = self.active_layer;
+        let mask = self.eng.doc.layers[idx].mask.clone();
+        f(&mut self.eng.doc.layers[idx].raster, mask.as_ref());
+        if self.eng.history.commit(name.to_owned(), &self.eng.doc) {
+            self.dirty = true;
+        }
+        self.refresh_composite();
+    }
+
+    /// 取样画布像素（吸管）
+    fn sample_pixel(&mut self, doc_pt: egui::Pos2) -> Option<Rgba> {
+        let x = doc_pt.x.round() as i64;
+        let y = doc_pt.y.round() as i64;
+        if x < 0 || y < 0 || x >= self.eng.doc.w as i64 || y >= self.eng.doc.h as i64 {
+            return None;
+        }
+        self.eng.refresh_composite();
+        let r = &self.eng.out_rgba;
+        Some(r.get(x as u32, y as u32))
     }
 
     // ---------- 画布 ----------
@@ -558,6 +656,127 @@ impl App {
             }
         }
 
+        // 形状工具（拖拽预览 + 释放绘制）
+        if self.tool == Tool::Shape && primary_ok {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.drag_start = hover;
+                self.drag_cur = hover;
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                self.drag_cur = hover;
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                if let (Some(a), Some(b)) = (self.drag_start.take(), self.drag_cur.take()) {
+                    let (kind, size, hard, op, fg, bg, stroke_on, fill_on) = (
+                        self.shape_kind,
+                        self.brush_size,
+                        self.brush_hardness,
+                        self.brush_opacity,
+                        self.fg,
+                        self.bg,
+                        self.shape_stroke,
+                        self.shape_fill,
+                    );
+                    self.layer_op("形状", move |raster, mask| {
+                        mengaying_engine::shape::draw_shape(
+                            raster,
+                            mask,
+                            kind,
+                            a.x,
+                            a.y,
+                            b.x,
+                            b.y,
+                            size,
+                            hard,
+                            op,
+                            fg,
+                            stroke_on,
+                            bg,
+                            fill_on,
+                        );
+                    });
+                }
+            }
+            if let (Some(a), Some(b)) = (self.drag_start, self.drag_cur) {
+                let sa = self.view.doc_to_screen(a);
+                let sb = self.view.doc_to_screen(b);
+                let stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+                match self.shape_kind {
+                    0 => {
+                        ui.painter().line_segment([sa, sb], stroke);
+                    }
+                    1 => {
+                        ui.painter().rect_stroke(
+                            egui::Rect::from_two_pos(sa, sb),
+                            0.0,
+                            stroke,
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                    _ => {
+                        ui.painter().circle_stroke(
+                            (sa + sb.to_vec2()) * 0.5,
+                            (sa - sb).length() * 0.5,
+                            stroke,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 渐变工具
+        if self.tool == Tool::Gradient && primary_ok {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.drag_start = hover;
+                self.drag_cur = hover;
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                self.drag_cur = hover;
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                if let (Some(a), Some(b)) = (self.drag_start.take(), self.drag_cur.take()) {
+                    let (radial, fg, bg) = (self.gradient_radial, self.fg, self.bg);
+                    self.layer_op("渐变", move |raster, mask| {
+                        mengaying_engine::fill::gradient(
+                            raster,
+                            mask,
+                            if radial { 1 } else { 0 },
+                            a.x,
+                            a.y,
+                            b.x,
+                            b.y,
+                            fg,
+                            bg,
+                        );
+                    });
+                }
+            }
+            if let (Some(a), Some(b)) = (self.drag_start, self.drag_cur) {
+                ui.painter().line_segment(
+                    [self.view.doc_to_screen(a), self.view.doc_to_screen(b)],
+                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                );
+            }
+        }
+
+        // 吸管
+        if self.tool == Tool::Eyedropper && primary_ok {
+            if resp.clicked_by(egui::PointerButton::Primary) {
+                if let Some(p) = hover {
+                    if let Some(c) = self.sample_pixel(p) {
+                        self.fg = c;
+                        self.status = format!("已吸取 #{:02X}{:02X}{:02X}", c.r, c.g, c.b);
+                    }
+                }
+            }
+        }
+
+        // 请求适应窗口（Ctrl+0 菜单触发）
+        if self.request_fit {
+            self.view = View::fit(doc_w, doc_h, rect);
+            self.request_fit = false;
+        }
+
         // 快捷键
         ui.ctx().input(|i| {
             use egui::Key;
@@ -576,6 +795,15 @@ impl App {
             }
             if i.key_pressed(Key::G) && !i.modifiers.ctrl {
                 self.tool = Tool::Bucket;
+            }
+            if i.key_pressed(Key::Q) && !i.modifiers.ctrl {
+                self.tool = Tool::Gradient;
+            }
+            if i.key_pressed(Key::U) && !i.modifiers.ctrl {
+                self.tool = Tool::Shape;
+            }
+            if i.key_pressed(Key::I) && !i.modifiers.ctrl {
+                self.tool = Tool::Eyedropper;
             }
             if i.key_pressed(Key::H) && !i.modifiers.ctrl {
                 self.tool = Tool::Hand;
@@ -602,6 +830,34 @@ impl App {
                     self.dirty = true;
                 }
             }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num0) {
+                self.request_fit = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num1) {
+                self.view.scale = 1.0;
+                self.view.off = egui::Vec2::ZERO;
+            }
+            if !i.modifiers.ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
+                self.view.scale = (self.view.scale * 1.25).min(64.0);
+            }
+            if !i.modifiers.ctrl && i.key_pressed(Key::Minus) {
+                self.view.scale = (self.view.scale * 0.8).max(0.02);
+            }
+            if i.key_pressed(Key::Delete) {
+                // 清除选区内容
+                if self.eng.doc.sel_active && self.eng.doc.selection.any() {
+                    let idx = self.active_layer;
+                    self.eng.history.begin_layer(&self.eng.doc, idx);
+                    selection::clear_pixels(
+                        &mut self.eng.doc.layers[idx].raster,
+                        &self.eng.doc.selection,
+                    );
+                    if self.eng.history.commit("清除选区".to_owned(), &self.eng.doc) {
+                        self.dirty = true;
+                    }
+                    self.refresh_composite();
+                }
+            }
         });
     }
 
@@ -613,6 +869,9 @@ impl App {
             (Tool::Eraser, "🧽"),
             (Tool::Move, "✥"),
             (Tool::Bucket, "🪣"),
+            (Tool::Gradient, "🌗"),
+            (Tool::Shape, "◈"),
+            (Tool::Eyedropper, "💧"),
             (Tool::Hand, "✋"),
             (Tool::Zoom, "🔍"),
             (Tool::RectSel, "▭"),
@@ -680,6 +939,27 @@ impl App {
             });
         ui.checkbox(&mut self.pressure_size, "压力 → 大小");
         ui.checkbox(&mut self.pressure_opacity, "压力 → 不透明度");
+        if self.tool == Tool::Shape {
+            ui.separator();
+            ui.label("形状");
+            egui::ComboBox::from_label("类型")
+                .selected_text(match self.shape_kind {
+                    0 => "直线",
+                    1 => "矩形",
+                    _ => "椭圆",
+                })
+                .show_ui(ui, |ui| {
+                    for (v, name) in [(0u32, "直线"), (1, "矩形"), (2, "椭圆")] {
+                        ui.selectable_value(&mut self.shape_kind, v, name);
+                    }
+                });
+            ui.checkbox(&mut self.shape_stroke, "描边");
+            ui.checkbox(&mut self.shape_fill, "填充");
+        }
+        if self.tool == Tool::Gradient {
+            ui.separator();
+            ui.checkbox(&mut self.gradient_radial, "径向渐变");
+        }
         egui::ComboBox::from_label("压感曲线")
             .selected_text(match self.pressure_curve {
                 1 => "柔和",
@@ -832,20 +1112,121 @@ impl App {
                     ui.close_menu();
                 }
             });
-            ui.menu_button("视图", |ui| {
-                if ui.button("适应窗口").clicked() {
-                    self.view = View { scale: 0.0, off: egui::Vec2::ZERO };
+            ui.menu_button("图像", |ui| {
+                if ui.button("画布大小…").clicked() {
+                    self.resize_w = self.eng.doc.w;
+                    self.resize_h = self.eng.doc.h;
+                    self.show_resize = true;
                     ui.close_menu();
                 }
-                if ui.button("实际大小").clicked() {
+                if ui.button("向下合并").clicked() && self.active_layer > 0 {
+                    self.eng.history.begin(&self.eng.doc);
+                    if self.eng.doc.merge_down(self.active_layer) {
+                        self.active_layer -= 1;
+                        if self.eng.history.commit("合并图层".to_owned(), &self.eng.doc) {
+                            self.dirty = true;
+                        }
+                    }
+                    self.refresh_composite();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("反相").clicked() {
+                    self.layer_op("反相", |r, m| filters::invert(r, m));
+                    ui.close_menu();
+                }
+                if ui.button("去色").clicked() {
+                    self.layer_op("去色", |r, m| filters::desaturate(r, m));
+                    ui.close_menu();
+                }
+                if ui.button("阈值 (128)").clicked() {
+                    self.layer_op("阈值", |r, m| filters::threshold(r, m, 128.0));
+                    ui.close_menu();
+                }
+                if ui.button("海报化 (4)").clicked() {
+                    self.layer_op("海报化", |r, m| filters::posterize(r, m, 4));
+                    ui.close_menu();
+                }
+                if ui.button("锐化").clicked() {
+                    self.layer_op("锐化", |r, m| filters::sharpen(r, m, 0.5));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("高斯模糊…").clicked() {
+                    self.show_blur = true;
+                    ui.close_menu();
+                }
+                if ui.button("亮度/对比度…").clicked() {
+                    self.show_bc = true;
+                    ui.close_menu();
+                }
+                if ui.button("色相/饱和度…").clicked() {
+                    self.show_hsl = true;
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("选择", |ui| {
+                if ui.button("全选 (Ctrl+A)").clicked() {
+                    self.eng.doc.selection.set_all();
+                    self.eng.doc.sel_active = true;
+                    ui.close_menu();
+                }
+                if ui.button("取消选区 (Esc)").clicked() {
+                    self.eng.doc.selection.clear();
+                    self.eng.doc.sel_active = false;
+                    ui.close_menu();
+                }
+                if ui.button("反选").clicked() {
+                    self.eng.doc.selection.invert();
+                    self.eng.doc.sel_active = true;
+                    ui.close_menu();
+                }
+                if ui.button("羽化…").clicked() {
+                    self.show_feather = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("填充选区 (前景色)").clicked() {
+                    if self.eng.doc.sel_active && self.eng.doc.selection.any() {
+                        let fg = self.fg;
+                        self.layer_op("填充选区", |r, m| {
+                            if let Some(m) = m {
+                                selection::fill_pixels(r, m, fg);
+                            }
+                        });
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("清除选区内容 (Del)").clicked() {
+                    if self.eng.doc.sel_active && self.eng.doc.selection.any() {
+                        let idx = self.active_layer;
+                        self.eng.history.begin_layer(&self.eng.doc, idx);
+                        selection::clear_pixels(
+                            &mut self.eng.doc.layers[idx].raster,
+                            &self.eng.doc.selection,
+                        );
+                        if self.eng.history.commit("清除选区".to_owned(), &self.eng.doc) {
+                            self.dirty = true;
+                        }
+                        self.refresh_composite();
+                    }
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("视图", |ui| {
+                if ui.button("适应窗口 (Ctrl+0)").clicked() {
+                    self.request_fit = true;
+                    ui.close_menu();
+                }
+                if ui.button("实际大小 (Ctrl+1)").clicked() {
                     self.view = View { scale: 1.0, off: egui::Vec2::ZERO };
                     ui.close_menu();
                 }
-                if ui.button("放大").clicked() {
+                if ui.button("放大 (+)").clicked() {
                     self.view.scale = (self.view.scale * 1.25).min(64.0);
                     ui.close_menu();
                 }
-                if ui.button("缩小").clicked() {
+                if ui.button("缩小 (-)").clicked() {
                     self.view.scale = (self.view.scale * 0.8).max(0.02);
                     ui.close_menu();
                 }
@@ -917,8 +1298,160 @@ impl eframe::App for App {
             self.canvas_ui(ui);
         });
 
+        self.dialogs(ctx);
+
         if self.drawing {
             ctx.request_repaint();
+        }
+    }
+}
+
+impl App {
+    /// 参数对话框（画布大小/模糊/亮度对比度/色相饱和度/羽化）
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.show_resize {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("画布大小")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("宽");
+                        ui.add(egui::DragValue::new(&mut self.resize_w).range(1..=8192));
+                        ui.label("高");
+                        ui.add(egui::DragValue::new(&mut self.resize_h).range(1..=8192));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            self.eng.history.begin(&self.eng.doc);
+                            self.eng.doc.resize_canvas(self.resize_w, self.resize_h, 4);
+                            if self.eng.history.commit("画布大小".to_owned(), &self.eng.doc) {
+                                self.dirty = true;
+                            }
+                            self.eng.reset_buffers();
+                            self.refresh_composite();
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_resize = false;
+            }
+        }
+
+        if self.show_blur {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("高斯模糊")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.blur_r, 0.5..=25.0).text("半径"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let r = self.blur_r;
+                            self.layer_op("高斯模糊", move |raster, mask| {
+                                filters::gaussian_blur(raster, mask, r);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_blur = false;
+            }
+        }
+
+        if self.show_bc {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("亮度/对比度")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.bc_b, -100.0..=100.0).text("亮度"));
+                    ui.add(egui::Slider::new(&mut self.bc_c, -100.0..=100.0).text("对比度"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let (b, c) = (self.bc_b, self.bc_c);
+                            self.layer_op("亮度/对比度", move |raster, mask| {
+                                filters::brightness_contrast(raster, mask, b, c);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_bc = false;
+            }
+        }
+
+        if self.show_hsl {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("色相/饱和度")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.hsl_h, -180.0..=180.0).text("色相"));
+                    ui.add(egui::Slider::new(&mut self.hsl_s, -100.0..=100.0).text("饱和度"));
+                    ui.add(egui::Slider::new(&mut self.hsl_l, -100.0..=100.0).text("明度"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let (h, s, l) = (self.hsl_h, self.hsl_s, self.hsl_l);
+                            self.layer_op("色相/饱和度", move |raster, mask| {
+                                filters::hue_saturation(raster, mask, h, s, l);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_hsl = false;
+            }
+        }
+
+        if self.show_feather {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("羽化选区")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.feather_r, 0.0..=50.0).text("半径"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let r = self.feather_r;
+                            selection::feather(&mut self.eng.doc.selection, r);
+                            self.status = "选区已羽化".to_owned();
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_feather = false;
+            }
         }
     }
 }
