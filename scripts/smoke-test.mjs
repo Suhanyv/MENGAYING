@@ -49,11 +49,11 @@ check("mya_composite", ex.mya_composite(e, slot) === 1);
 const nameBuf = alloc(enc.encode("测试"));
 const idx = ex.mya_add_layer(e, nameBuf[0], nameBuf[1]);
 check("mya_add_layer", idx === 1);
-const pts = new Float32Array([10, 10, 1, 20, 12, 1, 30, 10, 1]);
+const pts = new Float32Array([10, 10, 1, 0, 0, 20, 12, 1, 30, 0, 30, 10, 1, -30, 0]);
 const ptsBuf = alloc(new Uint8Array(pts.buffer));
 const red = (255 << 24) | (0 << 16) | (0 << 8) | 255;
 const green = (0 << 24) | (255 << 16) | (0 << 8) | 255;
-check("mya_brush_stroke", ex.mya_brush_stroke(e, idx, ptsBuf[0], 3, 8, 1.0, 1.0, red, 0) === 1);
+check("mya_brush_stroke", ex.mya_brush_stroke(e, idx, ptsBuf[0], 3, 8, 1.0, 1.0, red, 0, 1, 1) === 1);
 {
   ex.mya_composite(e, slot);
   const { len, ptr } = readOut(slot);
