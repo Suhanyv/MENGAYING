@@ -162,6 +162,7 @@ export class App implements AppLike {
   private firstLayout = true;
   private dirty = false;
   private autosaveTimer = 0;
+  private dataDir = "";
   private layerGen = 0;
   private thumbCache = new Map<string, { w: number; h: number; data: Uint8Array }>();
 
@@ -214,7 +215,7 @@ export class App implements AppLike {
     this.installErrorLogger();
   }
 
-  /** 前端异常记录到 F:\MENGAYINGData\error.log（排查用） */
+  /** 前端异常记录到数据目录 error.log（排查用） */
   private installErrorLogger(): void {
     const log = async (msg: string) => {
       try {
@@ -222,8 +223,9 @@ export class App implements AppLike {
         const { invoke } = await import("@tauri-apps/api/core");
         const line = `[${new Date().toISOString()}] ${msg}\n`;
         const enc = new TextEncoder().encode(line);
-        let b64 = bytesToB64(enc);
-        await invoke("append_file", { path: "F:\\MENGAYINGData\\error.log", dataBase64: b64 });
+        const b64 = bytesToB64(enc);
+        const dir = this.dataDir || "F:\\MENGAYINGData";
+        await invoke("append_file", { path: dir + "\\error.log", dataBase64: b64 });
         void b64;
       } catch {
         // 静默
@@ -1201,13 +1203,25 @@ export class App implements AppLike {
     this.autosaveTimer = window.setInterval(() => void this.autosave(), 120000);
   }
 
+  private async autosavePath(): Promise<string> {
+    if (!this.dataDir) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        this.dataDir = (await invoke("get_data_dir")) as string;
+      } catch {
+        this.dataDir = "F:\\MENGAYINGData";
+      }
+    }
+    return this.dataDir + "\\autosave.mya";
+  }
+
   private async autosave(): Promise<void> {
     if (!isTauri() || !this.dirty) return;
     try {
       const bytes = this.engine.projectBytes();
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("write_file_bytes", {
-        path: "F:\\MENGAYINGData\\autosave.mya",
+        path: await this.autosavePath(),
         dataBase64: bytesToB64(bytes),
       });
     } catch {
@@ -1219,7 +1233,8 @@ export class App implements AppLike {
     if (!isTauri()) return;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const exists = (await invoke("file_exists", { path: "F:\\MENGAYINGData\\autosave.mya" })) as boolean;
+      const path = await this.autosavePath();
+      const exists = (await invoke("file_exists", { path })) as boolean;
       if (!exists) return;
       confirm(t("autosave.title"), t("autosave.found"), () => void this.restoreAutosave());
     } catch {
@@ -1230,7 +1245,7 @@ export class App implements AppLike {
   private async restoreAutosave(): Promise<void> {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const b64 = (await invoke("read_file_bytes", { path: "F:\\MENGAYINGData\\autosave.mya" })) as string;
+      const b64 = (await invoke("read_file_bytes", { path: await this.autosavePath() })) as string;
       if (this.engine.loadProject(b64ToBytes(b64))) {
         this.syncDocAfterLoad();
         this.toast(t("autosave.restored"));
@@ -2193,7 +2208,7 @@ export class App implements AppLike {
     if (!isTauri()) return;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("delete_file", { path: "F:\\MENGAYINGData\\autosave.mya" });
+      await invoke("delete_file", { path: await this.autosavePath() });
     } catch {
       // 静默
     }

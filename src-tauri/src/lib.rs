@@ -118,10 +118,31 @@ async fn api_request(req: ApiRequest) -> Result<ApiResponse, String> {
     }
 }
 
-// ================= 设置存储（F:\MENGAYINGData） =================
+// ================= 设置存储（自适应数据目录） =================
 
+/// 数据目录：优先 F:\MENGAYINGData（开发机），不可用则回退 %LOCALAPPDATA%\MENGAYING
 fn data_dir() -> PathBuf {
-    PathBuf::from("F:\\MENGAYINGData")
+    let f = PathBuf::from("F:\\MENGAYINGData");
+    if f.exists() {
+        return f;
+    }
+    // F 盘存在且可创建 → 用 F 盘
+    if PathBuf::from("F:\\").exists() {
+        if fs::create_dir_all(&f).is_ok() {
+            return f;
+        }
+    }
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let d = local.join("MENGAYING");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+#[tauri::command]
+fn get_data_dir() -> String {
+    data_dir().to_string_lossy().into_owned()
 }
 
 #[tauri::command]
@@ -153,6 +174,7 @@ pub fn run() {
             file_exists,
             delete_file,
             append_file,
+            get_data_dir,
             api_request,
             settings_get,
             settings_set
