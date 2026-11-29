@@ -222,6 +222,92 @@ fn paint_gradient(p: &egui::Painter, rect: egui::Rect, top: egui::Color32, botto
     p.add(egui::Shape::mesh(mesh));
 }
 
+/// 绘制文档（投影 + 棋盘格 + 旋转纹理 + 边框）
+fn draw_doc(
+    ui: &egui::Ui,
+    view: &View,
+    tex: egui::TextureId,
+    checker: Option<egui::TextureId>,
+    doc_w: f32,
+    doc_h: f32,
+) {
+    let p0 = view.doc_to_screen(egui::pos2(0.0, 0.0));
+    let p1 = view.doc_to_screen(egui::pos2(doc_w, 0.0));
+    let p2 = view.doc_to_screen(egui::pos2(doc_w, doc_h));
+    let p3 = view.doc_to_screen(egui::pos2(0.0, doc_h));
+    let aabb = egui::Rect::from_min_max(
+        egui::pos2(
+            p0.x.min(p1.x).min(p2.x).min(p3.x),
+            p0.y.min(p1.y).min(p2.y).min(p3.y),
+        ),
+        egui::pos2(
+            p0.x.max(p1.x).max(p2.x).max(p3.x),
+            p0.y.max(p1.y).max(p2.y).max(p3.y),
+        ),
+    );
+    // 画布投影（旋转四边形 + 偏移）
+    {
+        let mut mesh = egui::Mesh::default();
+        let off = egui::vec2(2.0, 3.0);
+        let sh = egui::Color32::from_black_alpha(90);
+        let pts = [p0 + off, p1 + off, p2 + off, p3 + off];
+        for pt in pts {
+            mesh.colored_vertex(pt, sh);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
+    // 透明区域棋盘格（旋转包围盒内，裁剪）
+    if let Some(ct) = checker {
+        let clipped = ui.painter().with_clip_rect(aabb);
+        let mut y = aabb.top().floor();
+        while y < aabb.bottom() {
+            let mut x = aabb.left().floor();
+            while x < aabb.right() {
+                let tile =
+                    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(32.0, 32.0));
+                clipped.image(
+                    ct,
+                    tile,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                x += 32.0;
+            }
+            y += 32.0;
+        }
+    }
+    // 文档纹理（四角直接映射 UV）
+    {
+        let mut mesh = egui::Mesh::with_texture(tex);
+        let uvs = [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(1.0, 0.0),
+            egui::pos2(1.0, 1.0),
+            egui::pos2(0.0, 1.0),
+        ];
+        let pts = [p0, p1, p2, p3];
+        for i in 0..4 {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pts[i],
+                uv: uvs[i],
+                color: egui::Color32::WHITE,
+            });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
+    // 旋转边框
+    let stroke = egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92));
+    let p = ui.painter();
+    p.line_segment([p0, p1], stroke);
+    p.line_segment([p1, p2], stroke);
+    p.line_segment([p2, p3], stroke);
+    p.line_segment([p3, p0], stroke);
+}
+
 /// 旋转绘制纹理（四顶点 + UV 映射）
 fn paint_image_rotated(
     p: &egui::Painter,
@@ -878,101 +964,18 @@ impl App {
             }
         }
 
-        // 绘制文档（笔画期间节流到 ~60fps 上传，非笔画立即上传）
-        if self.tex_dirty || self.tex.is_none() {
-            let min_interval = if self.drawing {
-                std::time::Duration::from_millis(16)
-            } else {
-                std::time::Duration::ZERO
-            };
-            if self.last_upload.elapsed() >= min_interval {
-                self.upload_tex(ui.ctx());
-                self.last_upload = std::time::Instant::now();
-            }
+        // 绘制文档（非笔画时正常上传；笔画期间由整笔重画路径即时上传+覆盖绘制）
+        if (self.tex_dirty || self.tex.is_none()) && !self.drawing {
+            self.upload_tex(ui.ctx());
+            self.last_upload = std::time::Instant::now();
         }
         // 旋转枢轴 = 画布区域中心
         self.view.pivot = rect.center();
 
         if let Some(tex) = &self.tex {
             let (doc_w, doc_h) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
-            // 文档四角（doc_to_screen 已含旋转 → 直接得到旋转后的四边形）
-            let p0 = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
-            let p1 = self.view.doc_to_screen(egui::pos2(doc_w, 0.0));
-            let p2 = self.view.doc_to_screen(egui::pos2(doc_w, doc_h));
-            let p3 = self.view.doc_to_screen(egui::pos2(0.0, doc_h));
-            let aabb = egui::Rect::from_min_max(
-                egui::pos2(
-                    p0.x.min(p1.x).min(p2.x).min(p3.x),
-                    p0.y.min(p1.y).min(p2.y).min(p3.y),
-                ),
-                egui::pos2(
-                    p0.x.max(p1.x).max(p2.x).max(p3.x),
-                    p0.y.max(p1.y).max(p2.y).max(p3.y),
-                ),
-            );
-            // 画布投影（旋转四边形 + 偏移）
-            {
-                let mut mesh = egui::Mesh::default();
-                let off = egui::vec2(2.0, 3.0);
-                let sh = egui::Color32::from_black_alpha(90);
-                let pts = [p0 + off, p1 + off, p2 + off, p3 + off];
-                for pt in pts {
-                    mesh.colored_vertex(pt, sh);
-                }
-                mesh.add_triangle(0, 1, 2);
-                mesh.add_triangle(0, 2, 3);
-                ui.painter().add(egui::Shape::mesh(mesh));
-            }
-            // 透明区域棋盘格（旋转包围盒内，裁剪）
-            if let Some(ct) = &self.checker_tex {
-                let clipped = ui.painter().with_clip_rect(aabb);
-                let mut y = aabb.top().floor();
-                while y < aabb.bottom() {
-                    let mut x = aabb.left().floor();
-                    while x < aabb.right() {
-                        let tile = egui::Rect::from_min_size(
-                            egui::pos2(x, y),
-                            egui::vec2(32.0, 32.0),
-                        );
-                        clipped.image(
-                            ct.id(),
-                            tile,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                        x += 32.0;
-                    }
-                    y += 32.0;
-                }
-            }
-            // 绘制文档纹理（四角直接映射 UV，不重复旋转）
-            {
-                let mut mesh = egui::Mesh::with_texture(tex.id());
-                let uvs = [
-                    egui::pos2(0.0, 0.0),
-                    egui::pos2(1.0, 0.0),
-                    egui::pos2(1.0, 1.0),
-                    egui::pos2(0.0, 1.0),
-                ];
-                let pts = [p0, p1, p2, p3];
-                for i in 0..4 {
-                    mesh.vertices.push(egui::epaint::Vertex {
-                        pos: pts[i],
-                        uv: uvs[i],
-                        color: egui::Color32::WHITE,
-                    });
-                }
-                mesh.add_triangle(0, 1, 2);
-                mesh.add_triangle(0, 2, 3);
-                ui.painter().add(egui::Shape::mesh(mesh));
-            }
-            // 旋转边框
-            let stroke = egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92));
-            let p = ui.painter();
-            p.line_segment([p0, p1], stroke);
-            p.line_segment([p1, p2], stroke);
-            p.line_segment([p2, p3], stroke);
-            p.line_segment([p3, p0], stroke);
+            let checker = self.checker_tex.as_ref().map(|t| t.id());
+            draw_doc(ui, &self.view, tex.id(), checker, doc_w, doc_h);
         }
 
         let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
@@ -1009,6 +1012,14 @@ impl App {
                 }
                 // 整笔重画（平滑曲线直达最新采样点）
                 self.redraw_stroke();
+                // 同帧即时上传 + 覆盖绘制（笔尖零延迟）
+                self.upload_tex(ui.ctx());
+                self.last_upload = std::time::Instant::now();
+                if let Some(t) = &self.tex {
+                    let checker = self.checker_tex.as_ref().map(|c| c.id());
+                    let (dw, dh) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
+                    draw_doc(ui, &self.view, t.id(), checker, dw, dh);
+                }
                 ui.ctx().request_repaint();
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
