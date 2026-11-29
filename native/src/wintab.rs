@@ -1,0 +1,143 @@
+//! WinTab 协议数位板支持（国产驱动常用；Windows Ink 未开启时 WM_POINTER 不送达）。
+//! 通过窗口消息 WT_PACKET 读取压力/倾斜，与 WM_POINTER 双通道并存。
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+
+/// WT_PACKET = WM_USER + WT_DEFBASE(0x7FF0)
+pub const WT_PACKET: u32 = 0x400 + 0x7FF0;
+
+const CXO_SYSTEM: u32 = 0x8000;
+const CXO_MESSAGES: u32 = 0x0004;
+const PK_X: u32 = 0x0100_0000;
+const PK_Y: u32 = 0x0200_0000;
+const PK_NORMAL_PRESSURE: u32 = 0x0800_0000;
+const PK_ORIENTATION: u32 = 0x2000_0000;
+const WT_DEFBASE: u32 = 0x7FF0;
+
+/// pktdef.h LOGCONTEXT（pack(1)）
+#[repr(C, packed)]
+struct LogContext {
+    name: [u8; 40],
+    options: u32,
+    status: u32,
+    locks: u32,
+    msg_base: u32,
+    device: u32,
+    pkt_rate: u32,
+    pkt_data: u32,
+    pkt_mode: u32,
+    move_mask: u32,
+    btn_dn_mask: u32,
+    btn_up_mask: u32,
+    in_org_x: i32,
+    in_org_y: i32,
+    in_ext_x: i32,
+    in_ext_y: i32,
+    out_org_x: i32,
+    out_org_y: i32,
+    out_ext_x: i32,
+    out_ext_y: i32,
+}
+
+/// 按 lcPktData 位序排列：X, Y, NORMAL_PRESSURE, ORIENTATION
+#[repr(C, packed)]
+struct Orientation {
+    azimuth: i32,
+    altitude: i32,
+    twist: i32,
+}
+
+#[repr(C, packed)]
+struct Packet {
+    x: u32,
+    y: u32,
+    pressure: u32,
+    orientation: Orientation,
+}
+
+static OPENED: AtomicBool = AtomicBool::new(false);
+static PKT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn wintab_addr(name: &'static [u8]) -> usize {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let nd: Vec<u16> = "wintab32.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = LoadLibraryW(nd.as_ptr());
+        if h.is_null() {
+            return 0;
+        }
+        let cname = name
+            .iter()
+            .copied()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u8>>();
+        GetProcAddress(h, cname.as_ptr()).map(|f| f as usize).unwrap_or(0)
+    }
+}
+
+/// 安装：查询默认上下文并打开（系统光标模式 + 消息模式）
+pub fn install(hwnd: HWND) {
+    if OPENED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut lc: LogContext = unsafe { std::mem::zeroed() };
+    // WTInfoA(0, 0, &lc) 填充默认值
+    type I = unsafe extern "system" fn(u32, u32, *mut core::ffi::c_void) -> u32;
+    let wt_info: I = unsafe { std::mem::transmute(wintab_addr(b"WTInfoA")) };
+    if wt_info as usize == 0 {
+        return;
+    }
+    let ok = unsafe { wt_info(0, 0, &mut lc as *mut _ as *mut _) };
+    if ok == 0 {
+        return; // 未安装 WinTab 驱动
+    }
+    lc.options |= CXO_SYSTEM | CXO_MESSAGES;
+    lc.msg_base = WT_DEFBASE;
+    lc.pkt_data = PK_X | PK_Y | PK_NORMAL_PRESSURE | PK_ORIENTATION;
+    lc.move_mask = PK_X | PK_Y;
+    lc.pkt_rate = 0;
+    type O = unsafe extern "system" fn(HWND, *const core::ffi::c_void, i32) -> isize;
+    let wt_open: O = unsafe { std::mem::transmute(wintab_addr(b"WTOpenA")) };
+    if wt_open as usize == 0 {
+        return;
+    }
+    let hctx = unsafe { wt_open(hwnd, &lc as *const _ as *const _, 1) };
+    if hctx != 0 {
+        OPENED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 处理 WT_PACKET 消息：l = HCTX，w = 序列号
+pub fn handle_packet(l: LPARAM, w: WPARAM) {
+    if !OPENED.load(Ordering::Relaxed) {
+        return;
+    }
+    type F = unsafe extern "system" fn(isize, u32, *mut core::ffi::c_void) -> i32;
+    let wt_packet: F = unsafe { std::mem::transmute(wintab_addr(b"WTPacket")) };
+    if wt_packet as usize == 0 {
+        return;
+    }
+    let mut pkt: Packet = unsafe { std::mem::zeroed() };
+    let ok = unsafe { wt_packet(l as isize, w as u32, &mut pkt as *mut _ as *mut _) };
+    if ok == 0 {
+        return;
+    }
+    PKT_COUNT.fetch_add(1, Ordering::Relaxed);
+    let pressure = (pkt.pressure as f32 / 1024.0).clamp(0.0, 1.0);
+    let az_deg = pkt.orientation.azimuth as f32 / 10.0;
+    let alt_deg = pkt.orientation.altitude as f32 / 10.0;
+    let elev = (90.0 - alt_deg).clamp(-60.0, 60.0);
+    let tx = az_deg.to_radians().sin() * elev;
+    let ty = az_deg.to_radians().cos() * elev;
+    crate::pen::update(pressure, tx.clamp(-90.0, 90.0), ty.clamp(-90.0, 90.0), true);
+}
+
+/// 诊断统计：(是否已打开 WinTab 上下文, 收到的包数)
+pub fn stats() -> (bool, usize) {
+    (OPENED.load(Ordering::Relaxed), PKT_COUNT.load(Ordering::Relaxed))
+}

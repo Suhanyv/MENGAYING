@@ -78,6 +78,10 @@ unsafe extern "system" fn pen_subclass(
     _ref: usize,
 ) -> LRESULT {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // WinTab 数据包消息（国产驱动）
+        if msg == crate::wintab::WT_PACKET {
+            crate::wintab::handle_packet(l, w);
+        }
         if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
             PTR_MSGS.fetch_add(1, Ordering::Relaxed);
             let pid = w as u32;
@@ -87,15 +91,12 @@ unsafe extern "system" fn pen_subclass(
                     PEN_MSGS.fetch_add(1, Ordering::Relaxed);
                     let mut info: POINTER_PEN_INFO = std::mem::zeroed();
                     if GetPointerPenInfo(pid, &mut info) != 0 {
-                        if let Ok(mut st) = PEN.lock() {
-                            st.sample.pressure = (info.pressure as f32 / 1024.0).clamp(0.0, 1.0);
-                            st.sample.tilt_x = info.tiltX as f32;
-                            st.sample.tilt_y = info.tiltY as f32;
-                            st.sample.in_contact =
-                                (info.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
-                            st.sample.last_ts = now_ms();
-                            st.seen = true;
-                        }
+                        update(
+                            info.pressure as f32 / 1024.0,
+                            info.tiltX as f32,
+                            info.tiltY as f32,
+                            (info.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0,
+                        );
                     }
                 }
             }
@@ -124,6 +125,18 @@ unsafe extern "system" fn pen_subclass(
             );
             0
         }
+    }
+}
+
+/// 更新笔状态（WM_POINTER 与 WinTab 双通道共用，最后写入者生效）
+pub fn update(pressure: f32, tilt_x: f32, tilt_y: f32, in_contact: bool) {
+    if let Ok(mut st) = PEN.lock() {
+        st.sample.pressure = pressure.clamp(0.0, 1.0);
+        st.sample.tilt_x = tilt_x.clamp(-90.0, 90.0);
+        st.sample.tilt_y = tilt_y.clamp(-90.0, 90.0);
+        st.sample.in_contact = in_contact;
+        st.sample.last_ts = now_ms();
+        st.seen = true;
     }
 }
 
@@ -165,6 +178,8 @@ pub fn install() {
             if reg as usize != 0 {
                 let _ = reg(hwnd, 0x0001); // PT_POINTER = 1（所有指针类型）
             }
+            // WinTab 协议回退（国产数位板驱动）
+            crate::wintab::install(hwnd);
         }
     }
 }

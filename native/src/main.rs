@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 mod pen;
 mod text;
+mod wintab;
 
 use eframe::egui;
 use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
@@ -1550,8 +1551,14 @@ impl eframe::App for App {
                 ));
                 let (pen_active, s) = pen::sample();
                 let (pmsg, pmsg2, installed) = pen::stats();
+                let (wt_open, wt_pkts) = wintab::stats();
                 ui.separator();
-                ui.label(format!("指针 {pmsg} · 笔 {pmsg2} · {}", if installed { "已挂载" } else { "未挂载" }));
+                ui.label(format!(
+                    "指针 {pmsg} · 笔 {pmsg2} · WinTab {} {} · {}",
+                    if wt_open { "开" } else { "无" },
+                    wt_pkts,
+                    if installed { "已挂载" } else { "未挂载" }
+                ));
                 if pen_active {
                     ui.separator();
                     ui.label(format!(
