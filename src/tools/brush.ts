@@ -10,6 +10,28 @@ export class BrushTool extends Tool {
   protected pts: { x: number; y: number; pressure: number; tiltX: number; tiltY: number }[] = [];
   protected lastDoc: Vec2 = { x: -1e9, y: -1e9 };
   protected lastScreen: Vec2 = { x: -1e9, y: -1e9 };
+  private airTimer = 0;
+  private airPhase = 0;
+
+  private startAirTimer(): void {
+    window.clearInterval(this.airTimer);
+    this.airTimer = window.setInterval(() => {
+      if (!this.drawing || this.app.brushParams().tip !== 3) return;
+      const last = this.pts[this.pts.length - 1];
+      if (!last) return;
+      // 原地持续喷涂：微小抖动避免零距离段被跳过
+      const jx = this.airPhase++ % 2 === 0 ? 0.02 : -0.02;
+      this.app.previewStroke(
+        [{ x: last.x + jx, y: last.y, pressure: last.pressure, tiltX: last.tiltX, tiltY: last.tiltY }],
+        false,
+      );
+    }, 60);
+  }
+
+  private stopAirTimer(): void {
+    window.clearInterval(this.airTimer);
+    this.airTimer = 0;
+  }
 
   onPointerDown(e: PointerEvent, doc: Vec2, screen: Vec2): void {
     // 0=左键/笔尖，1=中键，5=笔尾橡皮
@@ -23,6 +45,7 @@ export class BrushTool extends Tool {
     this.app.beginStroke();
     // 立即画出起点
     this.app.previewStroke(this.pts, true);
+    if (this.app.brushParams().tip === 3) this.startAirTimer();
   }
 
   onPointerMove(e: PointerEvent, doc: Vec2, screen: Vec2): void {
@@ -57,6 +80,7 @@ export class BrushTool extends Tool {
   onPointerUp(_e: PointerEvent, _doc: Vec2, _screen: Vec2): void {
     if (!this.drawing) return;
     this.drawing = false;
+    this.stopAirTimer();
     this.app.endStroke();
     this.pts = [];
   }
@@ -64,6 +88,7 @@ export class BrushTool extends Tool {
   onKeyDown(e: KeyboardEvent): boolean {
     if (e.key === "Escape" && this.drawing) {
       this.drawing = false;
+      this.stopAirTimer();
       this.app.cancelStroke();
       this.pts = [];
       return true;
@@ -76,6 +101,28 @@ export class BrushTool extends Tool {
     const p = this.app.brushParams();
     // 缩小时保持最小可见半径
     const r = Math.max(3, (p.size / 2) * this.app.viewport.scale);
+    if (p.tip === 1) {
+      // 方形笔尖
+      g.strokeStyle = "rgba(255,255,255,0.9)";
+      g.lineWidth = 1;
+      g.strokeRect(this.lastScreen.x - r, this.lastScreen.y - r, r * 2, r * 2);
+      g.strokeStyle = "rgba(0,0,0,0.7)";
+      g.strokeRect(this.lastScreen.x - r + 1, this.lastScreen.y - r + 1, r * 2 - 2, r * 2 - 2);
+      return;
+    }
+    if (p.tip === 3) {
+      // 喷枪：双层圆
+      g.beginPath();
+      g.arc(this.lastScreen.x, this.lastScreen.y, r, 0, Math.PI * 2);
+      g.strokeStyle = "rgba(255,255,255,0.9)";
+      g.lineWidth = 1;
+      g.stroke();
+      g.beginPath();
+      g.arc(this.lastScreen.x, this.lastScreen.y, r * 0.45, 0, Math.PI * 2);
+      g.strokeStyle = "rgba(0,0,0,0.7)";
+      g.stroke();
+      return;
+    }
     g.beginPath();
     g.arc(this.lastScreen.x, this.lastScreen.y, r, 0, Math.PI * 2);
     g.strokeStyle = "rgba(255,255,255,0.9)";

@@ -116,6 +116,7 @@ export class App implements AppLike {
     brushPressureSize: true,
     brushPressureOpacity: true,
     brushPressureCurve: 0 as 0 | 1 | 2,
+    brushTip: 0 as 0 | 1 | 2 | 3,
     theme: { ...DEFAULT_THEME } as ThemeDef,
     panels: ["nav", "theme", "color", "brush", "layers", "history", "api"] as string[],
     panelCollapsed: {} as Record<string, boolean>,
@@ -662,6 +663,7 @@ export class App implements AppLike {
         pressureSize: this.state.brushPressureSize,
         pressureOpacity: this.state.brushPressureOpacity,
         pressureCurve: this.state.brushPressureCurve,
+        tip: this.state.brushTip,
       };
     }
     return {
@@ -673,6 +675,7 @@ export class App implements AppLike {
       pressureSize: this.state.brushPressureSize,
       pressureOpacity: this.state.brushPressureOpacity,
       pressureCurve: this.state.brushPressureCurve,
+      tip: this.state.brushTip,
     };
   }
 
@@ -681,7 +684,10 @@ export class App implements AppLike {
     this.engine.historyBeginLayer(this.state.activeLayer);
   }
 
-  previewStroke(pts: { x: number; y: number; pressure: number }[], first: boolean): void {
+  previewStroke(
+    pts: { x: number; y: number; pressure: number; tiltX?: number; tiltY?: number }[],
+    first: boolean,
+  ): void {
     // 蒙版编辑状态与图层实际蒙版不同步时（如撤销后）自动回退到普通画笔
     if (this.state.maskEditing && !this.engine.layerHasMask(this.state.activeLayer)) {
       this.state.maskEditing = false;

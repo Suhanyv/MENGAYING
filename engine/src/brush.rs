@@ -27,6 +27,8 @@ pub struct BrushParams {
     pub pressure_opacity: bool,
     /// 压感曲线：0 线性 1 柔和（低压力更灵敏） 2 强烈（高压力更灵敏）
     pub pressure_curve: u8,
+    /// 笔尖：0 圆形 1 方形 2 铅笔（硬像素） 3 喷枪（低流量叠加）
+    pub tip: u8,
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -45,11 +47,75 @@ pub fn stamp(
     color: Rgba,
     erase: bool,
 ) {
-    stamp_tilted(raster, mask, x, y, radius, hardness, opacity, color, erase, 0.0, 0.0);
+    stamp_tipped(raster, mask, x, y, radius, hardness, opacity, color, erase, 0.0, 0.0, 0);
 }
 
-/// 笔触（带倾斜）：笔杆倾斜方向拉长成椭圆，模拟真实笔压变形
-pub fn stamp_tilted(
+/// src-over 单像素绘制
+#[inline]
+fn paint_px(raster: &mut Raster, x: u32, y: u32, a: f32, color: Rgba, erase: bool) {
+    let old = raster.get(x, y);
+    let n = if erase {
+        let na = (old.a as f32 / 255.0) * (1.0 - a);
+        Rgba::new(old.r, old.g, old.b, (na * 255.0).round() as u8)
+    } else {
+        let sa = a;
+        let ba = old.a as f32 / 255.0;
+        let oa = sa + ba * (1.0 - sa);
+        if oa <= 0.0 {
+            Rgba::TRANSPARENT
+        } else {
+            let c = |src: f32, dst: f32| (src * sa + dst * ba * (1.0 - sa)) / oa;
+            let u = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            Rgba::new(
+                u(c(color.r as f32 / 255.0, old.r as f32 / 255.0)),
+                u(c(color.g as f32 / 255.0, old.g as f32 / 255.0)),
+                u(c(color.b as f32 / 255.0, old.b as f32 / 255.0)),
+                u(oa),
+            )
+        }
+    };
+    raster.set(x, y, n);
+}
+
+/// 铅笔笔尖：硬边像素，无抗锯齿、无倾斜
+fn stamp_pencil(
+    raster: &mut Raster,
+    mask: Option<&Mask>,
+    x: f32,
+    y: f32,
+    radius: f32,
+    opacity: f32,
+    color: Rgba,
+    erase: bool,
+) {
+    let r = radius.max(0.5);
+    let x0 = ((x - r).floor() as i64).max(0) as u32;
+    let y0 = ((y - r).floor() as i64).max(0) as u32;
+    let x1 = ((x + r).ceil() as i64).clamp(0, raster.w as i64) as u32;
+    let y1 = ((y + r).ceil() as i64).clamp(0, raster.h as i64) as u32;
+    let r2 = r * r;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            if let Some(m) = mask {
+                if !m.get(px, py) {
+                    continue;
+                }
+            }
+            let dx = px as f32 + 0.5 - x;
+            let dy = py as f32 + 0.5 - y;
+            if dx * dx + dy * dy > r2 {
+                continue;
+            }
+            paint_px(raster, px, py, opacity, color, erase);
+        }
+    }
+}
+
+/// 笔触（带倾斜与笔尖类型）：
+/// - 圆形：倾斜拉长成椭圆（软边）
+/// - 方形：倾斜旋转（软边）
+/// - 铅笔：硬像素圆
+pub fn stamp_tipped(
     raster: &mut Raster,
     mask: Option<&Mask>,
     x: f32,
@@ -61,6 +127,7 @@ pub fn stamp_tilted(
     erase: bool,
     tilt_x: f32,
     tilt_y: f32,
+    tip: u8,
 ) {
     let r = radius.max(0.5);
     let hardness = hardness.clamp(0.0, 1.0);
@@ -68,7 +135,12 @@ pub fn stamp_tilted(
     if opacity <= 0.0 {
         return;
     }
-    // 倾斜 → 椭圆足迹（沿倾斜方向拉长）
+    if tip == 2 {
+        stamp_pencil(raster, mask, x, y, r, opacity, color, erase);
+        return;
+    }
+    let square = tip == 1;
+    // 倾斜 → 椭圆/旋转方形足迹
     let tilt_m = (tilt_x * tilt_x + tilt_y * tilt_y).sqrt() / 90.0;
     let tilt_m = tilt_m.clamp(0.0, 1.0);
     let (cos, sin, rx, ry) = if tilt_m < 0.05 {
@@ -96,14 +168,22 @@ pub fn stamp_tilted(
             }
             let dx = px as f32 + 0.5 - x;
             let dy = py as f32 + 0.5 - y;
-            // 旋转到椭圆局部坐标
             let ex = dx * cos + dy * sin;
             let ey = -dx * sin + dy * cos;
-            let d2 = (ex * ex) / (rx * rx) + (ey * ey) / (ry * ry);
-            if d2 >= 1.0 {
-                continue;
-            }
-            let d = d2.sqrt();
+            let d = if square {
+                let dxn = ex.abs() / rx;
+                let dynv = ey.abs() / ry;
+                if dxn > 1.0 || dynv > 1.0 {
+                    continue;
+                }
+                dxn.max(dynv)
+            } else {
+                let d2 = (ex * ex) / (rx * rx) + (ey * ey) / (ry * ry);
+                if d2 >= 1.0 {
+                    continue;
+                }
+                d2.sqrt()
+            };
             let coverage = if d <= hardness {
                 1.0
             } else {
@@ -113,28 +193,7 @@ pub fn stamp_tilted(
             if a <= 0.0 {
                 continue;
             }
-            let old = raster.get(px, py);
-            let n = if erase {
-                let na = (old.a as f32 / 255.0) * (1.0 - a);
-                Rgba::new(old.r, old.g, old.b, (na * 255.0).round() as u8)
-            } else {
-                let sa = a;
-                let ba = old.a as f32 / 255.0;
-                let oa = sa + ba * (1.0 - sa);
-                if oa <= 0.0 {
-                    Rgba::TRANSPARENT
-                } else {
-                    let c = |src: f32, dst: f32| (src * sa + dst * ba * (1.0 - sa)) / oa;
-                    let u = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-                    Rgba::new(
-                        u(c(color.r as f32 / 255.0, old.r as f32 / 255.0)),
-                        u(c(color.g as f32 / 255.0, old.g as f32 / 255.0)),
-                        u(c(color.b as f32 / 255.0, old.b as f32 / 255.0)),
-                        u(oa),
-                    )
-                }
-            };
-            raster.set(px, py, n);
+            paint_px(raster, px, py, a, color, erase);
         }
     }
 }
@@ -167,7 +226,7 @@ impl StrokeSession {
         }
     }
 
-    /// 压感动力学：压力 → 大小 / 不透明度（可配置）
+    /// 压感动力学 + 笔尖类型
     fn stamp_at(
         &self,
         raster: &mut Raster,
@@ -185,28 +244,51 @@ impl StrokeSession {
             2 => pr * pr,
             _ => pr,
         };
-        let radius = if self.params.pressure_size {
-            self.radius * (0.25 + 0.75 * pr)
-        } else {
-            self.radius
+        let tip = self.params.tip;
+        let (radius, hardness, opacity) = match tip {
+            2 => (
+                // 铅笔：固定大小、硬边（笔尖内忽略硬度），压力 → 不透明度
+                self.radius,
+                1.0,
+                if self.params.pressure_opacity {
+                    self.params.opacity * (0.3 + 0.7 * pr)
+                } else {
+                    self.params.opacity
+                },
+            ),
+            3 => (
+                // 喷枪：固定大小、软边、低流量（原地持续喷涂叠加）
+                self.radius,
+                0.15,
+                (self.params.opacity * 0.1 * (0.3 + 0.7 * pr)).min(0.3),
+            ),
+            _ => (
+                if self.params.pressure_size {
+                    self.radius * (0.25 + 0.75 * pr)
+                } else {
+                    self.radius
+                },
+                self.params.hardness,
+                if self.params.pressure_opacity {
+                    self.params.opacity * (0.3 + 0.7 * pr)
+                } else {
+                    self.params.opacity
+                },
+            ),
         };
-        let opacity = if self.params.pressure_opacity {
-            self.params.opacity * (0.3 + 0.7 * pr)
-        } else {
-            self.params.opacity
-        };
-        stamp_tilted(
+        stamp_tipped(
             raster,
             mask,
             x,
             y,
             radius,
-            self.params.hardness,
+            hardness,
             opacity,
             self.params.color,
             self.params.erase,
             tilt_x,
             tilt_y,
+            tip,
         );
     }
 

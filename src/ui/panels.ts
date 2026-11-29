@@ -301,6 +301,7 @@ export class BrushPanel {
   private swatch!: HTMLElement;
   private pressureSel!: HTMLSelectElement;
   private curveSel!: HTMLSelectElement;
+  private tipSel!: HTMLSelectElement;
 
   constructor(private rootEl: HTMLElement, private app: App) {
     this.build();
@@ -397,6 +398,30 @@ export class BrushPanel {
     this.curveSel = curveSel;
     cRow.appendChild(curveSel);
     this.rootEl.appendChild(cRow);
+
+    // 笔尖类型
+    const tRow = h("div", "brush-row");
+    tRow.append(h("span", "brush-label", t("brush.tip")));
+    const tipSel = document.createElement("select");
+    const tipOpts: [string, string][] = [
+      ["round", "tip.round"],
+      ["square", "tip.square"],
+      ["pencil", "tip.pencil"],
+      ["airbrush", "tip.airbrush"],
+    ];
+    for (const [v, key] of tipOpts) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = t(key);
+      tipSel.appendChild(o);
+    }
+    tipSel.addEventListener("change", () => {
+      const map: Record<string, number> = { round: 0, square: 1, pencil: 2, airbrush: 3 };
+      this.app.state.brushTip = (map[tipSel.value] ?? 0) as 0 | 1 | 2 | 3;
+    });
+    this.tipSel = tipSel;
+    tRow.appendChild(tipSel);
+    this.rootEl.appendChild(tRow);
   }
 
   render(): void {
@@ -417,6 +442,8 @@ export class BrushPanel {
         : "off";
     this.curveSel.value =
       s.brushPressureCurve === 1 ? "soft" : s.brushPressureCurve === 2 ? "hard" : "linear";
+    const tipMap = ["round", "square", "pencil", "airbrush"];
+    this.tipSel.value = tipMap[s.brushTip] ?? "round";
   }
 }
 

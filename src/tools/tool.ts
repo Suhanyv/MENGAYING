@@ -18,7 +18,10 @@ export interface AppLike {
   };
   brushParams(): BrushParams;
   beginStroke(): void;
-  previewStroke(pts: { x: number; y: number; pressure: number }[], first: boolean): void;
+  previewStroke(
+    pts: { x: number; y: number; pressure: number; tiltX?: number; tiltY?: number }[],
+    first: boolean,
+  ): void;
   endStroke(label?: string): void;
   cancelStroke(): void;
   requestRender(): void;
