@@ -59,11 +59,14 @@ fn with_engine<R>(e: u32, f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
 
 // ================= 前端分配内存（输入缓冲/输出槽位） =================
 
-const ARENA_SIZE: usize = 256 * 1024 * 1024;
+const CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
 struct Arena {
-    mem: Box<[u8]>,
-    bump: usize,
+    /// 64MB 分块（分块不会移动，指针稳定）
+    chunks: Vec<Box<[u8]>>,
+    bump_chunk: usize,
+    bump_off: usize,
+    /// 空闲块 (ptr, size)，按 ptr 升序维护
     free: Vec<(usize, usize)>,
 }
 
@@ -72,38 +75,82 @@ static ARENA: Mutex<Option<Arena>> = Mutex::new(None);
 fn with_arena<R>(f: impl FnOnce(&mut Arena) -> R) -> R {
     let mut g = ARENA.lock().unwrap();
     let a = g.get_or_insert_with(|| Arena {
-        mem: vec![0u8; ARENA_SIZE].into_boxed_slice(),
-        bump: 0,
+        chunks: Vec::new(),
+        bump_chunk: 0,
+        bump_off: 0,
         free: Vec::new(),
     });
     f(a)
 }
 
+impl Arena {
+    fn alloc(&mut self, size: usize) -> u32 {
+        let size = size.max(1);
+        // 1) 空闲块 first-fit
+        if let Some(i) = self.free.iter().position(|(_, s)| *s >= size) {
+            let (ptr, blk) = self.free.remove(i);
+            if blk > size + 8 {
+                let rem = (ptr + size, blk - size);
+                let pos = self.free.partition_point(|(p, _)| *p < rem.0);
+                self.free.insert(pos, rem);
+            }
+            return ptr as u32;
+        }
+        // 2) bump 分配（分块推进）
+        loop {
+            if self.bump_chunk >= self.chunks.len() {
+                // 新分块：OOM 时优雅失败（返回 0）
+                let mut v: Vec<u8> = Vec::new();
+                if v.try_reserve_exact(CHUNK_SIZE).is_err() {
+                    return 0;
+                }
+                v.resize(CHUNK_SIZE, 0);
+                self.chunks.push(v.into_boxed_slice());
+                self.bump_off = 0;
+            }
+            let room = CHUNK_SIZE - self.bump_off;
+            if room >= size {
+                let base = self.bump_chunk * CHUNK_SIZE;
+                let ptr = base + self.bump_off;
+                self.bump_off += size;
+                return ptr as u32;
+            }
+            self.bump_chunk += 1;
+            self.bump_off = 0;
+        }
+    }
+
+    fn free(&mut self, ptr: usize, size: usize) {
+        let size = size.max(1);
+        let mut start = ptr;
+        let mut end = ptr + size;
+        let mut i = 0;
+        while i < self.free.len() {
+            let (p, s) = self.free[i];
+            let pe = p + s;
+            if pe == start {
+                start = p;
+                self.free.remove(i);
+                continue;
+            }
+            if end == p {
+                end = pe;
+                self.free.remove(i);
+                continue;
+            }
+            if p > end {
+                break;
+            }
+            i += 1;
+        }
+        let pos = self.free.partition_point(|(p, _)| *p < start);
+        self.free.insert(pos, (start, end - start));
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mya_alloc(size: u32) -> u32 {
-    with_arena(|a| {
-        let size = (size as usize).max(1);
-        if let Some((i, (ptr, blk))) = a
-            .free
-            .iter()
-            .enumerate()
-            .find(|(_, (_, s))| *s >= size)
-            .map(|(i, b)| (i, *b))
-        {
-            a.free.remove(i);
-            if blk > size + 8 {
-                a.free.push((ptr + size, blk - size));
-            }
-            ptr as u32
-        } else {
-            let ptr = a.bump;
-            if ptr + size > a.mem.len() {
-                return 0;
-            }
-            a.bump += size;
-            ptr as u32
-        }
-    })
+    with_arena(|a| a.alloc(size as usize))
 }
 
 #[no_mangle]
@@ -111,7 +158,7 @@ pub extern "C" fn mya_free(ptr: u32, size: u32) {
     if ptr == 0 {
         return;
     }
-    with_arena(|a| a.free.push((ptr as usize, (size as usize).max(1))));
+    with_arena(|a| a.free(ptr as usize, size as usize));
 }
 
 // ================= 不安全读写辅助 =================

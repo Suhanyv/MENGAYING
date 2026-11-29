@@ -168,6 +168,27 @@ const pname = alloc(enc.encode("粘贴"));
 const pasteIdx = ex.mya_clip_paste(e, pname[0], pname[1]);
 check("mya_clip_paste", pasteIdx !== 0xffffffff && ex.mya_layer_count(e) === layerCountBefore + 1);
 
+// ================= 竞技场压力（混合尺寸反复分配/释放） =================
+{
+  let arenaOk = true;
+  const ptrs = [];
+  for (let i = 0; i < 4000; i++) {
+    const sz = i % 3 === 0 ? 8 * 1024 * 1024 : i % 3 === 1 ? 128 : 4096;
+    const p = ex.mya_alloc(sz);
+    if (p === 0) {
+      arenaOk = false;
+      break;
+    }
+    ptrs.push([p, sz]);
+    if (ptrs.length > 32) {
+      const [fp, fs] = ptrs.shift();
+      ex.mya_free(fp, fs);
+    }
+  }
+  for (const [fp, fs] of ptrs) ex.mya_free(fp, fs);
+  check("竞技场压力分配（混合尺寸）", arenaOk);
+}
+
 // ================= 重启恢复后能否作画（回归） =================
 {
   // 导出工程字节

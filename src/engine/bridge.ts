@@ -191,8 +191,14 @@ export class Engine {
     this.slot = ex.mya_alloc(16);
   }
 
+  private scratchPtr = 0;
+  private scratchSize = 0;
+
   destroy(): void {
     if (this.id) this.ex.mya_destroy(this.id);
+    if (this.scratchPtr) this.ex.mya_free(this.scratchPtr, this.scratchSize);
+    this.scratchPtr = 0;
+    this.scratchSize = 0;
   }
 
   private get mem(): DataView {
@@ -216,9 +222,22 @@ export class Engine {
     this.ex.mya_free(ptr, len);
   }
 
+  /** 常驻临时缓冲（高频小分配复用，消除竞技场碎片） */
+  private scratchBytes(data: Uint8Array): { ptr: number; len: number } {
+    const len = data.length;
+    if (len > this.scratchSize) {
+      if (this.scratchPtr) this.ex.mya_free(this.scratchPtr, this.scratchSize);
+      this.scratchPtr = this.ex.mya_alloc(len || 1);
+      if (this.scratchPtr === 0) throw new Error("WASM arena out of memory");
+      this.scratchSize = len;
+    }
+    if (len > 0) new Uint8Array(this.ex.memory.buffer, this.scratchPtr, len).set(data);
+    return { ptr: this.scratchPtr, len };
+  }
+
   /** UTF-8 字符串输入 */
   private utf8(s: string): { ptr: number; len: number } {
-    return this.allocBytes(this.enc.encode(s));
+    return this.scratchBytes(this.enc.encode(s));
   }
 
   private readOut(): { len: number; ptr: number } {
@@ -263,9 +282,10 @@ export class Engine {
   }
 
   addTextLayer(meta: TextMetaJS & { pixels: Uint8Array; w: number; h: number }): number {
-    const name = this.utf8(meta.text.slice(0, 32));
-    const text = this.utf8(meta.text);
-    const family = this.utf8(meta.fontFamily);
+    // 多字符串同传：必须用独立缓冲（scratch 会被覆盖）
+    const name = this.allocBytes(this.enc.encode(meta.text.slice(0, 32)));
+    const text = this.allocBytes(this.enc.encode(meta.text));
+    const family = this.allocBytes(this.enc.encode(meta.fontFamily));
     const px = this.allocBytes(meta.pixels);
     const [r, g, b] = hexToRgb(meta.color);
     const rv = this.ex.mya_add_text_layer(
@@ -280,8 +300,8 @@ export class Engine {
   }
 
   updateTextLayer(idx: number, meta: TextMetaJS & { pixels: Uint8Array; w: number; h: number }): boolean {
-    const text = this.utf8(meta.text);
-    const family = this.utf8(meta.fontFamily);
+    const text = this.allocBytes(this.enc.encode(meta.text));
+    const family = this.allocBytes(this.enc.encode(meta.fontFamily));
     const px = this.allocBytes(meta.pixels);
     const [r, g, b] = hexToRgb(meta.color);
     const rv = this.ex.mya_update_text_layer(
@@ -369,10 +389,8 @@ export class Engine {
   }
 
   setLayerRgba(idx: number, bytes: Uint8Array): boolean {
-    const b = this.allocBytes(bytes);
-    const r = this.ex.mya_set_layer_rgba(this.id, idx, b.ptr, b.len);
-    this.freeBytes(b.ptr, b.len);
-    return r === 1;
+    const b = this.scratchBytes(bytes);
+    return this.ex.mya_set_layer_rgba(this.id, idx, b.ptr, b.len) === 1;
   }
 
   clearLayer(idx: number): void {
@@ -411,7 +429,7 @@ export class Engine {
       buf[i * 3 + 1] = pt.y;
       buf[i * 3 + 2] = pt.pressure;
     });
-    return this.allocBytes(new Uint8Array(buf.buffer));
+    return this.scratchBytes(new Uint8Array(buf.buffer));
   }
 
   /** 开始笔迹会话（实时预览） */
@@ -543,9 +561,8 @@ export class Engine {
 
   /** 移动工具实时拖动：清空图层并按偏移重贴原始快照 */
   shiftLayerFrom(idx: number, snapshot: Uint8Array, dx: number, dy: number): void {
-    const b = this.allocBytes(snapshot);
+    const b = this.scratchBytes(snapshot);
     this.ex.mya_shift_layer_from(this.id, idx, b.ptr, b.len, dx, dy);
-    this.freeBytes(b.ptr, b.len);
   }
 
   transformLayer(idx: number, cx: number, cy: number, sx: number, sy: number, rot: number, tx: number, ty: number): void {

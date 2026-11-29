@@ -67,9 +67,10 @@ impl DocMeta {
         postcard::from_bytes(b).ok()
     }
 
-    /// 把元数据应用回文档（保持图层像素；层数变化时按索引重排像素）
+    /// 把元数据应用回文档（移动而非克隆像素；层数变化时按索引重排像素）
     pub fn apply(&self, doc: &mut Document) {
-        let old: Vec<Raster> = doc.layers.iter().map(|l| l.raster.clone()).collect();
+        let mut old: Vec<Raster> =
+            std::mem::take(&mut doc.layers).into_iter().map(|l| l.raster).collect();
         doc.w = self.w;
         doc.h = self.h;
         doc.selection = self.selection.clone();
@@ -80,10 +81,11 @@ impl DocMeta {
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                let raster = old
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| Raster::new(self.w, self.h));
+                let raster = if let Some(r) = old.get_mut(i) {
+                    std::mem::take(r)
+                } else {
+                    Raster::new(self.w, self.h)
+                };
                 Layer {
                     id: m.id,
                     name: m.name.clone(),
