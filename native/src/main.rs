@@ -1,0 +1,917 @@
+//! MENGAYING 原生版（Rust + egui）：直接调用 mengaying-engine，无 WebView2/WASM/JS。
+//!
+//! MVP：画布缩放平移、画笔/橡皮/移动/油漆桶/抓手/放大镜/矩形选区、
+//! 图层面板、撤销重做、打开/保存 .mya、导入图片、导出 PNG、中文字体。
+
+use std::path::PathBuf;
+
+use eframe::egui;
+use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
+use mengaying_engine::document::Document;
+use mengaying_engine::history::History;
+use mengaying_engine::layer::Layer;
+use mengaying_engine::raster::Raster;
+use mengaying_engine::selection::{self, SelMode};
+use mengaying_engine::types::Rgba;
+use mengaying_engine::Engine;
+
+// ================= 工具 =================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Brush,
+    Eraser,
+    Move,
+    Bucket,
+    Hand,
+    Zoom,
+    RectSel,
+}
+
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Brush => "画笔",
+            Tool::Eraser => "橡皮",
+            Tool::Move => "移动",
+            Tool::Bucket => "油漆桶",
+            Tool::Hand => "抓手",
+            Tool::Zoom => "缩放",
+            Tool::RectSel => "矩形选区",
+        }
+    }
+}
+
+// ================= 视图变换 =================
+
+#[derive(Clone, Copy)]
+struct View {
+    scale: f32,
+    off: egui::Vec2,
+}
+
+impl View {
+    fn doc_to_screen(&self, p: egui::Pos2) -> egui::Pos2 {
+        egui::pos2(p.x * self.scale + self.off.x, p.y * self.scale + self.off.y)
+    }
+    fn screen_to_doc(&self, rect: egui::Rect, p: egui::Pos2) -> Option<egui::Pos2> {
+        if !rect.contains(p) {
+            return None;
+        }
+        Some(egui::pos2((p.x - self.off.x) / self.scale, (p.y - self.off.y) / self.scale))
+    }
+    fn fit(doc_w: f32, doc_h: f32, rect: egui::Rect) -> Self {
+        let s = ((rect.width() - 40.0) / doc_w).min((rect.height() - 40.0) / doc_h).max(0.02);
+        Self {
+            scale: s,
+            off: egui::vec2(
+                rect.center().x - doc_w * s * 0.5,
+                rect.center().y - doc_h * s * 0.5,
+            ),
+        }
+    }
+    fn zoom_at(&mut self, rect: egui::Rect, p: egui::Pos2, factor: f32) {
+        let old = self.scale;
+        self.scale = (self.scale * factor).clamp(0.02, 64.0);
+        let k = self.scale / old;
+        self.off = egui::vec2(
+            p.x - (p.x - self.off.x) * k,
+            p.y - (p.y - self.off.y) * k,
+        );
+        let _ = rect;
+    }
+}
+
+// ================= 应用 =================
+
+struct App {
+    eng: Engine,
+    view: View,
+    tool: Tool,
+    fg: Rgba,
+    bg: Rgba,
+    brush_size: f32,
+    brush_hardness: f32,
+    brush_opacity: f32,
+    pressure_size: bool,
+    pressure_opacity: bool,
+    pressure_curve: u8,
+    tip: u8,
+    active_layer: usize,
+    tex: Option<egui::TextureHandle>,
+    tex_dirty: bool,
+    path: Option<PathBuf>,
+    dirty: bool,
+    // 笔迹
+    drawing: bool,
+    session: Option<(usize, StrokeSession)>,
+    // 矩形选区
+    sel_start: Option<egui::Pos2>,
+    sel_cur: Option<egui::Pos2>,
+    // 抓手/空格
+    panning: bool,
+    last_pan: Option<egui::Pos2>,
+    status: String,
+    fitted: bool,
+}
+
+fn next_id(doc: &Document) -> u32 {
+    doc.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // 中文字体
+        let mut fonts = egui::FontDefinitions::default();
+        let mut loaded = false;
+        for path in ["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\simhei.ttf", "C:\\Windows\\Fonts\\simsun.ttc"] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
+                for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    if let Some(list) = fonts.families.get_mut(&fam) {
+                        list.insert(0, "cjk".to_owned());
+                    }
+                }
+                loaded = true;
+                break;
+            }
+        }
+        let _ = loaded;
+        cc.egui_ctx.set_fonts(fonts);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let eng = Engine::new(1920, 1080, Rgba::WHITE);
+        Self {
+            eng,
+            view: View { scale: 1.0, off: egui::Vec2::ZERO },
+            tool: Tool::Brush,
+            fg: Rgba::BLACK,
+            bg: Rgba::WHITE,
+            brush_size: 24.0,
+            brush_hardness: 0.7,
+            brush_opacity: 1.0,
+            pressure_size: true,
+            pressure_opacity: true,
+            pressure_curve: 0,
+            tip: 0,
+            active_layer: 0,
+            tex: None,
+            tex_dirty: true,
+            path: None,
+            dirty: false,
+            drawing: false,
+            session: None,
+            sel_start: None,
+            sel_cur: None,
+            panning: false,
+            last_pan: None,
+            status: "就绪".to_owned(),
+            fitted: false,
+        }
+    }
+
+    fn brush_params(&self) -> BrushParams {
+        let is_erase = self.tool == Tool::Eraser;
+        let color = if is_erase && self.active_layer == 0 { self.bg } else { self.fg };
+        BrushParams {
+            size: self.brush_size,
+            hardness: self.brush_hardness,
+            opacity: self.brush_opacity,
+            color,
+            erase: is_erase && self.active_layer > 0,
+            pressure_size: self.pressure_size,
+            pressure_opacity: self.pressure_opacity,
+            pressure_curve: self.pressure_curve,
+            tip: self.tip,
+        }
+    }
+
+    fn refresh_composite(&mut self) {
+        self.eng.refresh_composite();
+        self.tex_dirty = true;
+    }
+
+    fn upload_tex(&mut self, ctx: &egui::Context) {
+        let r = &self.eng.out_rgba;
+        let img = egui::ColorImage::from_rgba_unmultiplied([r.w as usize, r.h as usize], &r.px);
+        self.tex = Some(ctx.load_texture("canvas", img, egui::TextureOptions::LINEAR));
+        self.tex_dirty = false;
+    }
+
+    // ---------- 文档操作 ----------
+
+    fn new_doc(&mut self) {
+        let eng = Engine::new(1920, 1080, Rgba::WHITE);
+        *self = App {
+            eng,
+            view: View { scale: 0.5, off: egui::Vec2::ZERO },
+            tool: self.tool,
+            fg: self.fg,
+            bg: self.bg,
+            brush_size: self.brush_size,
+            brush_hardness: self.brush_hardness,
+            brush_opacity: self.brush_opacity,
+            pressure_size: self.pressure_size,
+            pressure_opacity: self.pressure_opacity,
+            pressure_curve: self.pressure_curve,
+            tip: self.tip,
+            active_layer: 0,
+            tex: None,
+            tex_dirty: true,
+            path: None,
+            dirty: false,
+            drawing: false,
+            session: None,
+            sel_start: None,
+            sel_cur: None,
+            panning: false,
+            last_pan: None,
+            status: "新建文档".to_owned(),
+            fitted: false,
+        };
+    }
+
+    fn load_into(&mut self, doc: Document) {
+        self.eng.doc = doc;
+        self.eng.history = History::new(50);
+        self.eng.reset_buffers();
+        self.eng.doc_version = 0;
+        self.eng.comp_cache = None;
+        self.active_layer = 0;
+        self.dirty = false;
+        self.tex = None;
+        self.tex_dirty = true;
+        self.fitted = false;
+    }
+
+    fn open_action(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("MENGAYING 工程/图片", &["mya", "png", "jpg", "jpeg"])
+            .pick_file()
+        {
+            match std::fs::read(&p) {
+                Ok(bytes) => {
+                    let doc = if bytes.len() > 8 && &bytes[0..8] == b"MENGAYIN" {
+                        Document::from_bytes(&bytes)
+                    } else {
+                        mengaying_engine::codec::decode_image(&bytes).map(|(w, h, rgba)| {
+                            let mut d = Document::new(w, h, Rgba::WHITE);
+                            d.layers[0].raster = Raster { w, h, px: rgba };
+                            d
+                        })
+                    };
+                    match doc {
+                        Some(d) => {
+                            self.load_into(d);
+                            self.path = Some(p);
+                            self.view = View { scale: 0.5, off: egui::Vec2::ZERO };
+                            self.status = "已打开".to_owned();
+                        }
+                        None => self.status = "打开失败：格式不支持".to_owned(),
+                    }
+                }
+                Err(e) => self.status = format!("读取失败: {e}"),
+            }
+        }
+    }
+
+    fn save_action(&mut self, save_as: bool) {
+        let path = if save_as || self.path.is_none() {
+            rfd::FileDialog::new()
+                .add_filter("MENGAYING 工程", &["mya"])
+                .set_file_name("未命名.mya")
+                .save_file()
+        } else {
+            self.path.clone()
+        };
+        if let Some(p) = path {
+            let p2 = if p.extension().is_none() {
+                p.with_extension("mya")
+            } else {
+                p
+            };
+            match std::fs::write(&p2, self.eng.doc.to_bytes()) {
+                Ok(()) => {
+                    self.path = Some(p2);
+                    self.dirty = false;
+                    self.status = "已保存".to_owned();
+                }
+                Err(e) => self.status = format!("保存失败: {e}"),
+            }
+        }
+    }
+
+    fn export_png(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("PNG 图片", &["png"])
+            .set_file_name("导出.png")
+            .save_file()
+        {
+            let p2 = if p.extension().is_none() { p.with_extension("png") } else { p };
+            let comp = self.eng.doc.composite();
+            let _ = std::fs::write(&p2, mengaying_engine::codec::encode_png(&comp))
+                .map(|_| self.status = "已导出 PNG".to_owned())
+                .map_err(|e| self.status = format!("导出失败: {e}"));
+        }
+    }
+
+    fn confirm_discard(&self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        rfd::MessageDialog::new()
+            .set_title("MENGAYING")
+            .set_description("当前文档有未保存修改，确定放弃？")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
+    }
+
+    // ---------- 笔画 ----------
+
+    fn stroke_begin(&mut self, doc_pt: egui::Pos2) {
+        let idx = self.active_layer;
+        self.eng.history.cancel();
+        self.eng.history.begin_layer(&self.eng.doc, idx);
+        let pt = BrushPoint {
+            x: doc_pt.x,
+            y: doc_pt.y,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        };
+        let sess = StrokeSession::begin(self.brush_params(), pt, self.eng.brush_image.clone());
+        self.session = Some((idx, sess));
+        self.drawing = true;
+    }
+
+    fn stroke_move(&mut self, doc_pt: egui::Pos2) {
+        if let Some((idx, sess)) = &mut self.session {
+            sess.append(
+                &mut self.eng.doc.layers[*idx].raster,
+                None,
+                &[BrushPoint {
+                    x: doc_pt.x,
+                    y: doc_pt.y,
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                }],
+            );
+            self.tex_dirty = true;
+        }
+    }
+
+    fn stroke_end(&mut self) {
+        if let Some((idx, mut sess)) = self.session.take() {
+            sess.finish(&mut self.eng.doc.layers[idx].raster, None);
+            if self.eng.history.commit("画笔".to_owned(), &self.eng.doc) {
+                self.dirty = true;
+            }
+            self.refresh_composite();
+        }
+        self.drawing = false;
+    }
+
+    // ---------- 画布 ----------
+
+    fn canvas_ui(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+        // 底色
+        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 26, 34));
+
+        let (doc_w, doc_h) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
+        // 首帧适应窗口
+        if !self.fitted {
+            self.view = View::fit(doc_w, doc_h, rect);
+            self.fitted = true;
+        }
+
+        // 缩放（滚轮）
+        if resp.hovered() {
+            let zoom = ui.input(|i| i.zoom_delta());
+            if zoom != 1.0 {
+                let p = resp.hover_pos().unwrap_or(rect.center());
+                self.view.zoom_at(rect, p, zoom);
+            }
+        }
+
+        // 平移（中键/右键拖动，或抓手工具主键）
+        let pan_btn = resp.dragged_by(egui::PointerButton::Middle)
+            || resp.dragged_by(egui::PointerButton::Secondary)
+            || (self.tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary));
+        if pan_btn {
+            self.view.off += resp.drag_delta();
+        }
+
+        // 放大镜工具：点击放大，右键缩小
+        if self.tool == Tool::Zoom {
+            if resp.clicked_by(egui::PointerButton::Primary) {
+                let p = resp.interact_pointer_pos().unwrap_or(rect.center());
+                self.view.zoom_at(rect, p, 1.3);
+            }
+            if resp.clicked_by(egui::PointerButton::Secondary) {
+                let p = resp.interact_pointer_pos().unwrap_or(rect.center());
+                self.view.zoom_at(rect, p, 0.77);
+            }
+        }
+
+        // 绘制文档
+        if self.tex_dirty || self.tex.is_none() {
+            self.upload_tex(ui.ctx());
+        }
+        if let Some(tex) = &self.tex {
+            let top_left = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
+            let bottom_right = self.view.doc_to_screen(egui::pos2(doc_w, doc_h));
+            let img_rect = egui::Rect::from_two_pos(top_left, bottom_right);
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            ui.painter().image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+        }
+
+        let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
+
+        // 画笔/橡皮
+        if matches!(self.tool, Tool::Brush | Tool::Eraser) {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(p) = hover {
+                    self.stroke_begin(p);
+                }
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) && self.drawing {
+                if let Some(p) = hover {
+                    self.stroke_move(p);
+                }
+                ui.ctx().request_repaint();
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
+                self.stroke_end();
+            }
+            // 笔刷光标
+            if let Some(p) = hover {
+                let r = (self.brush_size * 0.5 * self.view.scale).max(2.0);
+                let c = self.view.doc_to_screen(p);
+                ui.painter().circle_stroke(c, r, egui::Stroke::new(1.0, egui::Color32::WHITE));
+            }
+        }
+
+        // 移动工具
+        if self.tool == Tool::Move {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
+                self.drawing = true;
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) && self.drawing {
+                let d = resp.drag_delta();
+                let idx = self.active_layer;
+                mengaying_engine::transform::translate(
+                    &mut self.eng.doc.layers[idx].raster,
+                    (d.x / self.view.scale).round() as i64,
+                    (d.y / self.view.scale).round() as i64,
+                );
+                self.tex_dirty = true;
+                ui.ctx().request_repaint();
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
+                self.drawing = false;
+                if self.eng.history.commit("移动".to_owned(), &self.eng.doc) {
+                    self.dirty = true;
+                }
+                self.refresh_composite();
+            }
+        }
+
+        // 油漆桶
+        if self.tool == Tool::Bucket {
+            if resp.clicked_by(egui::PointerButton::Primary) {
+                if let Some(p) = hover {
+                    self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
+                    let idx = self.active_layer;
+                    mengaying_engine::fill::bucket(
+                        &mut self.eng.doc.layers[idx].raster,
+                        None,
+                        p.x.round() as u32,
+                        p.y.round() as u32,
+                        0.0,
+                        true,
+                        self.fg,
+                    );
+                    if self.eng.history.commit("油漆桶".to_owned(), &self.eng.doc) {
+                        self.dirty = true;
+                    }
+                    self.refresh_composite();
+                }
+            }
+        }
+
+        // 矩形选区
+        if self.tool == Tool::RectSel {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.sel_start = hover;
+                self.sel_cur = hover;
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                self.sel_cur = hover;
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                if let (Some(a), Some(b)) = (self.sel_start, self.sel_cur) {
+                    self.eng.doc.sel_active = true;
+                    selection::shape(
+                        &mut self.eng.doc.selection,
+                        SelMode::Replace,
+                        0,
+                        a.x.min(b.x),
+                        a.y.min(b.y),
+                        a.x.max(b.x),
+                        a.y.max(b.y),
+                    );
+                    self.status = "选区已创建（Esc 取消选区）".to_owned();
+                }
+                self.sel_start = None;
+                self.sel_cur = None;
+            }
+            // 选区虚线框
+            if let (Some(a), Some(b)) = (self.sel_start, self.sel_cur) {
+                let r = egui::Rect::from_two_pos(self.view.doc_to_screen(a), self.view.doc_to_screen(b));
+                ui.painter().rect_stroke(
+                    r,
+                    0.0,
+                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+
+        // 快捷键
+        ui.ctx().input(|i| {
+            use egui::Key;
+            if i.key_pressed(Key::Escape) {
+                self.eng.doc.selection.clear();
+                self.eng.doc.sel_active = false;
+            }
+            if i.key_pressed(Key::B) && !i.modifiers.ctrl {
+                self.tool = Tool::Brush;
+            }
+            if i.key_pressed(Key::E) && !i.modifiers.ctrl {
+                self.tool = Tool::Eraser;
+            }
+            if i.key_pressed(Key::V) && !i.modifiers.ctrl {
+                self.tool = Tool::Move;
+            }
+            if i.key_pressed(Key::G) && !i.modifiers.ctrl {
+                self.tool = Tool::Bucket;
+            }
+            if i.key_pressed(Key::H) && !i.modifiers.ctrl {
+                self.tool = Tool::Hand;
+            }
+            if i.key_pressed(Key::Z) && !i.modifiers.ctrl {
+                self.tool = Tool::Zoom;
+            }
+            if i.key_pressed(Key::M) && !i.modifiers.ctrl {
+                self.tool = Tool::RectSel;
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Z) {
+                self.eng.history.cancel();
+                if self.eng.history.undo(&mut self.eng.doc) {
+                    self.eng.reset_buffers();
+                    self.refresh_composite();
+                    self.dirty = true;
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Y) {
+                self.eng.history.cancel();
+                if self.eng.history.redo(&mut self.eng.doc) {
+                    self.eng.reset_buffers();
+                    self.refresh_composite();
+                    self.dirty = true;
+                }
+            }
+        });
+    }
+
+    // ---------- 面板 ----------
+
+    fn tools_panel(&mut self, ui: &mut egui::Ui) {
+        let tools = [
+            (Tool::Brush, "🖌"),
+            (Tool::Eraser, "🧽"),
+            (Tool::Move, "✥"),
+            (Tool::Bucket, "🪣"),
+            (Tool::Hand, "✋"),
+            (Tool::Zoom, "🔍"),
+            (Tool::RectSel, "▭"),
+        ];
+        for (t, icon) in tools {
+            let sel = self.tool == t;
+            if ui
+                .add_enabled(!sel, egui::Button::new(egui::RichText::new(icon).size(18.0)))
+                .on_hover_text(t.name())
+                .clicked()
+            {
+                self.tool = t;
+            }
+        }
+        ui.separator();
+        ui.label(format!("工具: {}", self.tool.name()));
+    }
+
+    fn right_panels(&mut self, ui: &mut egui::Ui) {
+        // 颜色
+        ui.label("颜色");
+        ui.horizontal(|ui| {
+            ui.label("前景");
+            let mut c = egui::Color32::from_rgba_unmultiplied(self.fg.r, self.fg.g, self.fg.b, self.fg.a);
+            if ui.color_edit_button_srgba(&mut c).changed() {
+                self.fg = Rgba::new(c.r(), c.g(), c.b(), c.a());
+            }
+            ui.label("背景");
+            let mut c2 = egui::Color32::from_rgba_unmultiplied(self.bg.r, self.bg.g, self.bg.b, self.bg.a);
+            if ui.color_edit_button_srgba(&mut c2).changed() {
+                self.bg = Rgba::new(c2.r(), c2.g(), c2.b(), c2.a());
+            }
+        });
+        let presets = [
+            [0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 180, 255], [0, 255, 120],
+            [255, 170, 0], [170, 0, 255], [255, 100, 150], [120, 120, 120],
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for p in presets {
+                let c = egui::Color32::from_rgb(p[0], p[1], p[2]);
+                if ui.add(egui::Button::new("").fill(c).min_size(egui::vec2(18.0, 18.0))).clicked() {
+                    self.fg = Rgba::new(p[0], p[1], p[2], 255);
+                }
+            }
+        });
+        ui.separator();
+
+        // 画笔
+        ui.label("画笔");
+        ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=400.0).text("大小"));
+        ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=1.0).text("硬度"));
+        ui.add(egui::Slider::new(&mut self.brush_opacity, 0.0..=1.0).text("不透明度"));
+        egui::ComboBox::from_label("笔尖")
+            .selected_text(match self.tip {
+                0 => "圆形",
+                1 => "方形",
+                2 => "铅笔",
+                3 => "喷枪",
+                _ => "自定义",
+            })
+            .show_ui(ui, |ui| {
+                for (v, name) in [(0u8, "圆形"), (1, "方形"), (2, "铅笔"), (3, "喷枪"), (4, "自定义")] {
+                    ui.selectable_value(&mut self.tip, v, name);
+                }
+            });
+        ui.checkbox(&mut self.pressure_size, "压力 → 大小");
+        ui.checkbox(&mut self.pressure_opacity, "压力 → 不透明度");
+        egui::ComboBox::from_label("压感曲线")
+            .selected_text(match self.pressure_curve {
+                1 => "柔和",
+                2 => "强烈",
+                _ => "线性",
+            })
+            .show_ui(ui, |ui| {
+                for (v, name) in [(0u8, "线性"), (1, "柔和"), (2, "强烈")] {
+                    ui.selectable_value(&mut self.pressure_curve, v, name);
+                }
+            });
+        ui.separator();
+
+        // 图层
+        ui.label("图层");
+        ui.horizontal(|ui| {
+            if ui.button("＋ 添加").clicked() {
+                self.eng.history.begin(&self.eng.doc);
+                let id = next_id(&self.eng.doc);
+                self.eng.doc.layers.push(Layer::new_raster(
+                    id,
+                    format!("图层 {}", self.eng.doc.layers.len() + 1),
+                    Raster::new(self.eng.doc.w, self.eng.doc.h),
+                ));
+                self.active_layer = self.eng.doc.layers.len() - 1;
+                if self.eng.history.commit("添加图层".to_owned(), &self.eng.doc) {
+                    self.dirty = true;
+                }
+                self.refresh_composite();
+            }
+            if ui.button("🗑").on_hover_text("删除当前图层").clicked()
+                && self.eng.doc.layers.len() > 1
+            {
+                self.eng.history.begin(&self.eng.doc);
+                self.eng.doc.layers.remove(self.active_layer);
+                if self.active_layer >= self.eng.doc.layers.len() {
+                    self.active_layer = self.eng.doc.layers.len() - 1;
+                }
+                if self.eng.history.commit("删除图层".to_owned(), &self.eng.doc) {
+                    self.dirty = true;
+                }
+                self.refresh_composite();
+            }
+            if ui.button("⇣").on_hover_text("向下合并").clicked() && self.active_layer > 0 {
+                self.eng.history.begin(&self.eng.doc);
+                if self.eng.doc.merge_down(self.active_layer) {
+                    self.active_layer -= 1;
+                    if self.eng.history.commit("合并图层".to_owned(), &self.eng.doc) {
+                        self.dirty = true;
+                    }
+                }
+                self.refresh_composite();
+            }
+        });
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            for i in (0..self.eng.doc.layers.len()).rev() {
+                let name = self.eng.doc.layers[i].name.clone();
+                let vis = self.eng.doc.layers[i].visible;
+                let sel = i == self.active_layer;
+                ui.horizontal(|ui| {
+                    let mut vis = vis;
+                    if ui.checkbox(&mut vis, "").changed() {
+                        self.eng.doc.layers[i].visible = vis;
+                        self.refresh_composite();
+                    }
+                    let txt = if sel {
+                        egui::RichText::new(&name).strong().color(egui::Color32::from_rgb(130, 170, 255))
+                    } else {
+                        egui::RichText::new(&name)
+                    };
+                    if ui.selectable_label(sel, txt).clicked() {
+                        self.active_layer = i;
+                    }
+                });
+            }
+        });
+        ui.separator();
+
+        // 历史
+        ui.label("历史");
+        let labels = self.eng.history.undo_labels();
+        let depth = labels.len();
+        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            for (i, l) in labels.iter().enumerate() {
+                if ui.selectable_label(false, l).clicked() {
+                    self.eng.history.cancel();
+                    if self.eng.history.goto(&mut self.eng.doc, i) {
+                        self.eng.reset_buffers();
+                        self.refresh_composite();
+                        self.dirty = true;
+                    }
+                }
+            }
+            if depth == 0 {
+                ui.label(egui::RichText::new("（空）").weak());
+            }
+        });
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button("文件", |ui| {
+                if ui.button("新建").clicked() && self.confirm_discard() {
+                    self.new_doc();
+                    ui.close_menu();
+                }
+                if ui.button("打开…").clicked() && self.confirm_discard() {
+                    self.open_action();
+                    ui.close_menu();
+                }
+                if ui.button("保存").clicked() {
+                    self.save_action(false);
+                    ui.close_menu();
+                }
+                if ui.button("另存为…").clicked() {
+                    self.save_action(true);
+                    ui.close_menu();
+                }
+                if ui.button("导出 PNG…").clicked() {
+                    self.export_png();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("退出").clicked() {
+                    std::process::exit(0);
+                }
+            });
+            ui.menu_button("编辑", |ui| {
+                if ui.button("撤销 (Ctrl+Z)").clicked() {
+                    self.eng.history.cancel();
+                    if self.eng.history.undo(&mut self.eng.doc) {
+                        self.eng.reset_buffers();
+                        self.refresh_composite();
+                        self.dirty = true;
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("重做 (Ctrl+Y)").clicked() {
+                    self.eng.history.cancel();
+                    if self.eng.history.redo(&mut self.eng.doc) {
+                        self.eng.reset_buffers();
+                        self.refresh_composite();
+                        self.dirty = true;
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("取消选区 (Esc)").clicked() {
+                    self.eng.doc.selection.clear();
+                    self.eng.doc.sel_active = false;
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("视图", |ui| {
+                if ui.button("适应窗口").clicked() {
+                    self.view = View { scale: 0.0, off: egui::Vec2::ZERO };
+                    ui.close_menu();
+                }
+                if ui.button("实际大小").clicked() {
+                    self.view = View { scale: 1.0, off: egui::Vec2::ZERO };
+                    ui.close_menu();
+                }
+                if ui.button("放大").clicked() {
+                    self.view.scale = (self.view.scale * 1.25).min(64.0);
+                    ui.close_menu();
+                }
+                if ui.button("缩小").clicked() {
+                    self.view.scale = (self.view.scale * 0.8).max(0.02);
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("帮助", |ui| {
+                if ui.button("关于").clicked() {
+                    self.status = "MENGAYING 原生版 v0.1 —— Rust 引擎 + egui 界面".to_owned();
+                    ui.close_menu();
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+            self.menu(ui);
+        });
+
+        egui::SidePanel::left("tools")
+            .resizable(false)
+            .default_width(46.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                self.tools_panel(ui);
+            });
+
+        egui::SidePanel::right("panels")
+            .resizable(true)
+            .default_width(250.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(4.0);
+                    self.right_panels(ui);
+                    ui.add_space(20.0);
+                });
+            });
+
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let name = self
+                    .path
+                    .as_ref()
+                    .map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+                    .unwrap_or_else(|| "未命名".to_owned());
+                ui.label(format!(
+                    "{} {}×{} · 图层 {} · 缩放 {:.0}% · {}{}",
+                    name,
+                    self.eng.doc.w,
+                    self.eng.doc.h,
+                    self.eng.doc.layers.len(),
+                    self.view.scale * 100.0,
+                    if self.dirty { "● " } else { "" },
+                    self.status
+                ));
+            });
+        });
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            self.canvas_ui(ui);
+        });
+
+        if self.drawing {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1440.0, 900.0])
+            .with_title("MENGAYING")
+            .with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "MENGAYING",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}

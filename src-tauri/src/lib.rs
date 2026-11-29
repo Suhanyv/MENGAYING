@@ -20,7 +20,16 @@ fn write_file_bytes(path: String, data_base64: String) -> Result<(), String> {
     let bytes = B64
         .decode(data_base64)
         .map_err(|e| format!("数据解码失败: {e}"))?;
-    fs::write(&path, bytes).map_err(|e| format!("写入文件失败: {e}"))
+    write_file_raw(path, bytes)
+}
+
+/// 原始字节写入（前端直接传二进制，避免大文件 base64 编码阻塞主线程）
+#[tauri::command]
+fn write_file_raw(path: String, data: Vec<u8>) -> Result<(), String> {
+    if let Some(parent) = PathBuf::from(&path).parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    fs::write(&path, data).map_err(|e| format!("写入文件失败: {e}"))
 }
 
 #[tauri::command]
@@ -171,6 +180,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_file_bytes,
             write_file_bytes,
+            write_file_raw,
             file_exists,
             delete_file,
             append_file,

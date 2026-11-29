@@ -170,6 +170,7 @@ export class App implements AppLike {
   private statusZoom!: HTMLSpanElement;
   private statusPos!: HTMLSpanElement;
   private statusSize!: HTMLSpanElement;
+  private statusMem!: HTMLSpanElement;
   private statusSel!: HTMLSpanElement;
   private statusMask!: HTMLSpanElement;
   private statusTool!: HTMLSpanElement;
@@ -288,6 +289,9 @@ export class App implements AppLike {
     this.statusMask.className = "status-sel";
     this.statusMask.textContent = "";
     sp5.appendChild(this.statusMask);
+    this.statusMem = document.createElement("span");
+    this.statusMem.className = "status-mem";
+    sp5.appendChild(this.statusMem);
     statusbar.append(this.statusTool, this.statusLayer, sp1, sp2, sp3, sp4, sp5);
     center.appendChild(statusbar);
 
@@ -656,6 +660,7 @@ export class App implements AppLike {
     const changed = this.engine.historyCommit(label);
     if (changed) {
       this.dirty = true;
+      this.markChanged();
       this.layerGen++;
       this.updateTitle();
     }
@@ -670,6 +675,7 @@ export class App implements AppLike {
     const changed = this.engine.historyCommit(label);
     if (changed) {
       this.dirty = true;
+      this.markChanged();
       this.layerGen++;
       this.updateTitle();
     }
@@ -747,6 +753,7 @@ export class App implements AppLike {
     const changed = this.engine.historyCommit(lb);
     if (changed) {
       this.dirty = true;
+      this.markChanged();
       this.layerGen++;
       this.updateTitle();
     }
@@ -1361,7 +1368,13 @@ export class App implements AppLike {
 
   private startAutosave(): void {
     window.clearInterval(this.autosaveTimer);
-    this.autosaveTimer = window.setInterval(() => void this.autosave(), 120000);
+    this.autosaveTimer = window.setInterval(() => void this.autosave(), 30000);
+  }
+
+  private lastChangeTs = 0;
+  private lastAutoTs = 0;
+  private markChanged(): void {
+    this.lastChangeTs = Date.now();
   }
 
   private async autosavePath(): Promise<string> {
@@ -1378,13 +1391,22 @@ export class App implements AppLike {
 
   private async autosave(): Promise<void> {
     if (!isTauri() || !this.dirty) return;
+    const now = Date.now();
+    // 停笔至少 20 秒且距上次保存至少 90 秒才保存（避免作画中途卡顿）
+    if (now - this.lastChangeTs < 20000 || now - this.lastAutoTs < 90000) return;
+    this.lastAutoTs = now;
     try {
       const bytes = this.engine.projectBytes();
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("write_file_bytes", {
-        path: await this.autosavePath(),
-        dataBase64: bytesToB64(bytes),
-      });
+      try {
+        // 二进制直传（无 base64 阻塞）；失败回退 base64
+        await invoke("write_file_raw", { path: await this.autosavePath(), data: bytes });
+      } catch {
+        await invoke("write_file_bytes", {
+          path: await this.autosavePath(),
+          dataBase64: bytesToB64(bytes),
+        });
+      }
     } catch {
       // 静默
     }
@@ -1624,6 +1646,7 @@ export class App implements AppLike {
     if (this.engine.historyUndo()) {
       this.layerGen++;
       this.dirty = true;
+      this.markChanged();
       this.updateTitle();
       this.ensureMaskState();
       this.refresh();
@@ -1635,6 +1658,7 @@ export class App implements AppLike {
     if (this.engine.historyRedo()) {
       this.layerGen++;
       this.dirty = true;
+      this.markChanged();
       this.updateTitle();
       this.ensureMaskState();
       this.refresh();

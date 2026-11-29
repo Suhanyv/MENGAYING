@@ -1,0 +1,16 @@
+[package]
+name = "mengaying-native"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "mengaying-native"
+path = "src/main.rs"
+
+[dependencies]
+mengaying-engine = { path = "../engine" }
+eframe = "0.31"
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
