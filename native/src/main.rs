@@ -1317,11 +1317,11 @@ impl App {
                         }
                     }
                 }
-                // 实时合成（只算本帧新增段 + 上一采样点衔接，成本恒定）+ 局部上传
+                // 实时合成（整笔累积包围盒：区域重建覆盖整条笔画，避免前面部分被底衬吞掉）
                 if let Some((idx, _)) = &self.session {
                     let idx = *idx;
-                    if let Some(delta) = self.stroke_delta.take() {
-                        self.refresh_split_region(idx, delta);
+                    if let Some(bbox) = self.stroke_delta {
+                        self.refresh_split_region(idx, bbox);
                     }
                 }
                 if let Some(t) = &self.tex {
