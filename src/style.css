@@ -515,6 +515,12 @@ input[type="range"] {
   text-transform: uppercase;
 }
 
+.rgb-input {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+}
+
 /* ---------- 历史面板 ---------- */
 
 .history-list {

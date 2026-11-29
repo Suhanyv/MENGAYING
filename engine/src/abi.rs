@@ -1439,6 +1439,41 @@ pub extern "C" fn mya_translate_layer(e: u32, idx: u32, dx: f32, dy: f32) -> u32
     .unwrap_or(0)
 }
 
+/// 移动工具增量平移（不失效复合缓存，会话期间高频调用；整数搬移无损）
+#[no_mangle]
+pub extern "C" fn mya_translate_delta(e: u32, idx: u32, dx: f32, dy: f32) -> u32 {
+    with_engine(e, |eng| {
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            transform::translate(&mut l.raster, dx.round() as i64, dy.round() as i64);
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// 为实时编辑会话准备复合拆分缓存（移动/画笔共用）
+#[no_mangle]
+pub extern "C" fn mya_ensure_comp_split(e: u32, idx: u32) -> u32 {
+    with_engine(e, |eng| {
+        ensure_comp_cache(eng, idx);
+        1
+    })
+    .unwrap_or(0)
+}
+
+/// 取消挂起快照并恢复文档（滤镜实时预览取消用）
+#[no_mangle]
+pub extern "C" fn mya_history_cancel_restore(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.history.cancel_restore(&mut eng.doc);
+        bump(eng);
+        1
+    })
+    .unwrap_or(0)
+}
+
 /// 移动工具实时拖动：以原始快照 src 为基准，清空图层后按偏移 (dx,dy) 重贴
 #[no_mangle]
 pub extern "C" fn mya_shift_layer_from(

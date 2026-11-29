@@ -90,6 +90,9 @@ export interface WasmExports {
   mya_project_bytes(e: number, out: number): number;
   mya_load_project(e: number, ptr: number, len: number): number;
   mya_translate_layer(e: number, idx: number, dx: number, dy: number): number;
+  mya_translate_delta(e: number, idx: number, dx: number, dy: number): number;
+  mya_ensure_comp_split(e: number, idx: number): number;
+  mya_history_cancel_restore(e: number): number;
   mya_shift_layer_from(e: number, idx: number, ptr: number, len: number, dx: number, dy: number): number;
   mya_transform_layer(
     e: number, idx: number, cx: number, cy: number, sx: number, sy: number,
@@ -583,6 +586,21 @@ export class Engine {
 
   translateLayer(idx: number, dx: number, dy: number): void {
     this.ex.mya_translate_layer(this.id, idx, dx, dy);
+  }
+
+  /** 移动工具：增量平移（不失效复合缓存） */
+  translateDelta(idx: number, dx: number, dy: number): void {
+    this.ex.mya_translate_delta(this.id, idx, dx, dy);
+  }
+
+  /** 为实时编辑会话准备复合拆分缓存 */
+  ensureCompSplit(idx: number): void {
+    this.ex.mya_ensure_comp_split(this.id, idx);
+  }
+
+  /** 取消挂起快照并恢复文档（预览取消） */
+  historyCancelRestore(): void {
+    this.ex.mya_history_cancel_restore(this.id);
   }
 
   /** 移动工具实时拖动：清空图层并按偏移重贴原始快照 */

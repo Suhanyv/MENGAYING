@@ -24,6 +24,8 @@ export function showModal(opts: {
   fields?: Field[];
   buttons?: ModalButton[];
   onSubmit: (values: Record<string, string | number | boolean>) => void;
+  onChange?: (values: Record<string, string | number | boolean>) => void;
+  onCancel?: () => void;
 }): void {
   const mask = document.createElement("div");
   mask.className = "modal-mask";
@@ -69,13 +71,22 @@ export function showModal(opts: {
         const cb = input as HTMLInputElement;
         cb.checked = Boolean(f.value);
         values[f.key] = cb.checked;
-        cb.addEventListener("change", () => (values[f.key] = cb.checked));
+        cb.addEventListener("change", () => {
+          values[f.key] = cb.checked;
+          opts.onChange?.(values);
+        });
       } else if (f.type === "number" || f.type === "range") {
         values[f.key] = Number(f.value ?? 0);
-        input.addEventListener("input", () => (values[f.key] = Number(input.value) || 0));
+        input.addEventListener("input", () => {
+          values[f.key] = Number(input.value) || 0;
+          opts.onChange?.(values);
+        });
       } else {
         values[f.key] = String(f.value ?? "");
-        input.addEventListener("input", () => (values[f.key] = (input as HTMLInputElement).value));
+        input.addEventListener("input", () => {
+          values[f.key] = (input as HTMLInputElement).value;
+          opts.onChange?.(values);
+        });
       }
     }
     row.appendChild(input);
@@ -90,6 +101,10 @@ export function showModal(opts: {
     { id: "cancel", label: t("dialog.cancel") },
   ];
   const close = () => mask.remove();
+  const cancel = () => {
+    close();
+    opts.onCancel?.();
+  };
   const submit = () => {
     close();
     opts.onSubmit(values);
@@ -98,21 +113,21 @@ export function showModal(opts: {
     const btn = document.createElement("button");
     btn.textContent = b.label;
     btn.className = b.primary ? "primary" : "";
-    btn.addEventListener("click", () => (b.id === "cancel" ? close() : submit()));
+    btn.addEventListener("click", () => (b.id === "cancel" ? cancel() : submit()));
     btns.appendChild(btn);
   }
   box.appendChild(btns);
 
   mask.appendChild(box);
   mask.addEventListener("mousedown", (e) => {
-    if (e.target === mask) close();
+    if (e.target === mask) cancel();
   });
   document.body.appendChild(mask);
 
   // 回车提交
   box.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !(e.target instanceof HTMLTextAreaElement)) submit();
-    if (e.key === "Escape") close();
+    if (e.key === "Escape") cancel();
   });
   const first = box.querySelector<HTMLElement>("input,select");
   first?.focus();

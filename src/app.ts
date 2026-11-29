@@ -28,7 +28,7 @@ import { GradientTool } from "./tools/gradient";
 import { CropTool } from "./tools/crop";
 import { ShapeTool } from "./tools/shape";
 import { MenuBar, type MenuDef, type MenuEntry } from "./ui/menubar";
-import { showModal, confirm } from "./ui/modal";
+import { showModal, confirm, type Field } from "./ui/modal";
 import { showContextMenu, type CtxRow } from "./ui/contextmenu";
 import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
 import { ApiPanel } from "./api/panel";
@@ -128,6 +128,7 @@ export class App implements AppLike {
   private transformStartDist = 0;
   private transformStartAngle = 0;
   private transformCorner: Vec2 = { x: 0, y: 0 };
+  private transformGhost: HTMLCanvasElement | null = null;
   private penErase = false;
   private spaceHeld = false;
   private pointers = new Map<number, { x: number; y: number }>();
@@ -446,6 +447,7 @@ export class App implements AppLike {
     if (changed) {
       this.dirty = true;
       this.layerGen++;
+      this.updateTitle();
     }
     this.refresh();
   }
@@ -459,6 +461,7 @@ export class App implements AppLike {
     if (changed) {
       this.dirty = true;
       this.layerGen++;
+      this.updateTitle();
     }
     this.refresh();
   }
@@ -528,6 +531,7 @@ export class App implements AppLike {
     if (changed) {
       this.dirty = true;
       this.layerGen++;
+      this.updateTitle();
     }
     this.refresh();
   }
@@ -553,6 +557,14 @@ export class App implements AppLike {
   engine_setLayerRgba(bytes: Uint8Array): void {
     this.engine.setLayerRgba(this.state.activeLayer, bytes);
     this.requestRender();
+  }
+
+  engine_ensureCompSplit(): void {
+    this.engine.ensureCompSplit(this.state.activeLayer);
+  }
+
+  engine_translateDelta(dx: number, dy: number): void {
+    this.engine.translateDelta(this.state.activeLayer, dx, dy);
   }
 
   bucketFillAt(x: number, y: number, contiguous: boolean): void {
@@ -974,6 +986,7 @@ export class App implements AppLike {
     this.layerGen++;
     this.viewport.fit();
     this.refresh();
+    this.updateTitle();
     this.statusSize.textContent = `${w} × ${h}`;
   }
 
@@ -1180,6 +1193,8 @@ export class App implements AppLike {
     this.engine.historyCancel();
     if (this.engine.historyUndo()) {
       this.layerGen++;
+      this.dirty = true;
+      this.updateTitle();
       this.ensureMaskState();
       this.refresh();
     }
@@ -1189,6 +1204,8 @@ export class App implements AppLike {
     this.engine.historyCancel();
     if (this.engine.historyRedo()) {
       this.layerGen++;
+      this.dirty = true;
+      this.updateTitle();
       this.ensureMaskState();
       this.refresh();
     }
@@ -1215,6 +1232,18 @@ export class App implements AppLike {
       center: { x: this.docW / 2, y: this.docH / 2 },
     };
     this.transformMode = null;
+    // 像素幽灵预览
+    try {
+      const px = this.engine.getLayerRgba(this.state.activeLayer);
+      const c = document.createElement("canvas");
+      c.width = this.docW;
+      c.height = this.docH;
+      const ictx = c.getContext("2d")!;
+      ictx.putImageData(new ImageData(new Uint8ClampedArray(px), this.docW, this.docH), 0, 0);
+      this.transformGhost = c;
+    } catch {
+      this.transformGhost = null;
+    }
     this.toast(t("transform.hint"));
   }
 
@@ -1345,11 +1374,13 @@ export class App implements AppLike {
     });
     this.transformState = null;
     this.transformMode = null;
+    this.transformGhost = null;
   }
 
   private cancelTransform(): void {
     this.transformState = null;
     this.transformMode = null;
+    this.transformGhost = null;
   }
 
   private drawTransformPreview(g: CanvasRenderingContext2D): void {
@@ -1357,6 +1388,23 @@ export class App implements AppLike {
     const vp = this.viewport;
     const sp = p.map((v) => vp.docToScreen(v.x, v.y));
     const sc = vp.docToScreen(c.x, c.y);
+    // 像素幽灵：当前图层内容按变换参数实时预览
+    if (this.transformGhost) {
+      const s = this.transformState!;
+      const { w, h, rot } = this.transformBox();
+      g.save();
+      g.globalAlpha = 0.55;
+      g.translate(sc.x, sc.y);
+      g.rotate(rot);
+      g.scale((w * vp.scale) / this.transformGhost.width, (h * vp.scale) / this.transformGhost.height);
+      g.drawImage(
+        this.transformGhost,
+        -this.transformGhost.width / 2,
+        -this.transformGhost.height / 2,
+      );
+      g.restore();
+      void s;
+    }
     g.strokeStyle = "#3b82f6";
     g.lineWidth = 1.5;
     g.beginPath();
@@ -1540,44 +1588,66 @@ export class App implements AppLike {
 
   // ================= 滤镜 =================
 
-  bcDialog(): void {
+  /** 滤镜对话框（实时预览：改动即应用，确定提交，取消恢复） */
+  private filterDialog(
+    titleKey: string,
+    fields: Field[],
+    apply: (v: Record<string, string | number | boolean>) => void,
+  ): void {
+    this.engine.historyBeginLayer(this.state.activeLayer);
     showModal({
-      title: t("image.bc"),
-      fields: [
-        { key: "b", label: t("dialog.bcBrightness"), type: "range", value: 0, min: -100, max: 100 },
-        { key: "c", label: t("dialog.bcContrast"), type: "range", value: 0, min: -100, max: 100 },
-      ],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.bc"), () =>
-          this.engine.filterBC(this.state.activeLayer, Number(v.b), Number(v.c)),
-        ),
+      title: t(titleKey),
+      fields,
+      onChange: (v) => {
+        apply(v);
+        this.requestRender();
+      },
+      onSubmit: (v) => {
+        apply(v);
+        const changed = this.engine.historyCommit(t(titleKey));
+        if (changed) {
+          this.dirty = true;
+          this.layerGen++;
+          this.updateTitle();
+        }
+        this.refresh();
+      },
+      onCancel: () => {
+        this.engine.historyCancelRestore();
+        this.refresh();
+      },
     });
   }
 
+  bcDialog(): void {
+    this.filterDialog(
+      "image.bc",
+      [
+        { key: "b", label: t("dialog.bcBrightness"), type: "range", value: 0, min: -100, max: 100 },
+        { key: "c", label: t("dialog.bcContrast"), type: "range", value: 0, min: -100, max: 100 },
+      ],
+      (v) => this.engine.filterBC(this.state.activeLayer, Number(v.b), Number(v.c)),
+    );
+  }
+
   hslDialog(): void {
-    showModal({
-      title: t("image.hsl"),
-      fields: [
+    this.filterDialog(
+      "image.hsl",
+      [
         { key: "hue", label: t("dialog.hue"), type: "range", value: 0, min: -180, max: 180 },
         { key: "sat", label: t("dialog.saturation"), type: "range", value: 0, min: -100, max: 100 },
         { key: "light", label: t("dialog.lightness"), type: "range", value: 0, min: -100, max: 100 },
       ],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.hsl"), () =>
-          this.engine.filterHSL(this.state.activeLayer, Number(v.hue), Number(v.sat), Number(v.light)),
-        ),
-    });
+      (v) => this.engine.filterHSL(this.state.activeLayer, Number(v.hue), Number(v.sat), Number(v.light)),
+    );
   }
 
   blurDialog(): void {
-    showModal({
-      title: t("image.blur"),
-      fields: [{ key: "r", label: t("dialog.radius"), type: "number", value: 5, min: 0.5, max: 25, step: 0.5 }],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.blur"), () =>
-          this.engine.filterBlur(this.state.activeLayer, Number(v.r)),
-        ),
-    });
+    this.filterDialog(
+      "image.blur",
+      [{ key: "r", label: t("dialog.radius"), type: "number", value: 5, min: 0.5, max: 25, step: 0.5 }],
+      (v) => this.engine.filterBlur(this.state.activeLayer, Number(v.r)),
+    );
   }
 
   invertAction(): void {
@@ -1589,73 +1659,53 @@ export class App implements AppLike {
   }
 
   thresholdDialog(): void {
-    showModal({
-      title: t("image.threshold"),
-      fields: [{ key: "level", label: t("dialog.threshold"), type: "range", value: 128, min: 0, max: 255 }],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.threshold"), () =>
-          this.engine.filterThreshold(this.state.activeLayer, Number(v.level)),
-        ),
-    });
+    this.filterDialog(
+      "image.threshold",
+      [{ key: "level", label: t("dialog.threshold"), type: "range", value: 128, min: 0, max: 255 }],
+      (v) => this.engine.filterThreshold(this.state.activeLayer, Number(v.level)),
+    );
   }
 
   posterizeDialog(): void {
-    showModal({
-      title: t("image.posterize"),
-      fields: [{ key: "levels", label: t("dialog.posterize"), type: "number", value: 4, min: 2, max: 32 }],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.posterize"), () =>
-          this.engine.filterPosterize(this.state.activeLayer, Number(v.levels)),
-        ),
-    });
+    this.filterDialog(
+      "image.posterize",
+      [{ key: "levels", label: t("dialog.posterize"), type: "number", value: 4, min: 2, max: 32 }],
+      (v) => this.engine.filterPosterize(this.state.activeLayer, Number(v.levels)),
+    );
   }
 
   levelsDialog(): void {
-    showModal({
-      title: t("image.levels"),
-      fields: [
+    this.filterDialog(
+      "image.levels",
+      [
         { key: "black", label: t("dialog.blackPoint"), type: "range", value: 0, min: 0, max: 254 },
         { key: "white", label: t("dialog.whitePoint"), type: "range", value: 255, min: 1, max: 255 },
         { key: "gamma", label: t("dialog.gamma"), type: "range", value: 1, min: 0.1, max: 5, step: 0.05 },
       ],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.levels"), () =>
-          this.engine.filterLevels(this.state.activeLayer, Number(v.black), Number(v.white), Number(v.gamma)),
-        ),
-    });
+      (v) => this.engine.filterLevels(this.state.activeLayer, Number(v.black), Number(v.white), Number(v.gamma)),
+    );
   }
 
   curvesDialog(): void {
-    showModal({
-      title: t("image.curves"),
-      fields: [
+    this.filterDialog(
+      "image.curves",
+      [
         { key: "x1", label: t("dialog.curvePoint1"), type: "range", value: 0.25, min: 0, max: 1, step: 0.01 },
         { key: "y1", label: t("dialog.curvePoint1Out"), type: "range", value: 0.25, min: 0, max: 1, step: 0.01 },
         { key: "x2", label: t("dialog.curvePoint2"), type: "range", value: 0.75, min: 0, max: 1, step: 0.01 },
         { key: "y2", label: t("dialog.curvePoint2Out"), type: "range", value: 0.75, min: 0, max: 1, step: 0.01 },
       ],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.curves"), () =>
-          this.engine.filterCurves(
-            this.state.activeLayer,
-            Number(v.x1),
-            Number(v.y1),
-            Number(v.x2),
-            Number(v.y2),
-          ),
-        ),
-    });
+      (v) =>
+        this.engine.filterCurves(this.state.activeLayer, Number(v.x1), Number(v.y1), Number(v.x2), Number(v.y2)),
+    );
   }
 
   sharpenDialog(): void {
-    showModal({
-      title: t("image.sharpen"),
-      fields: [{ key: "amount", label: t("dialog.amount"), type: "range", value: 0.5, min: 0, max: 1, step: 0.01 }],
-      onSubmit: (v) =>
-        this.commitLayer(t("image.sharpen"), () =>
-          this.engine.filterSharpen(this.state.activeLayer, Number(v.amount)),
-        ),
-    });
+    this.filterDialog(
+      "image.sharpen",
+      [{ key: "amount", label: t("dialog.amount"), type: "range", value: 0.5, min: 0, max: 1, step: 0.01 }],
+      (v) => this.engine.filterSharpen(this.state.activeLayer, Number(v.amount)),
+    );
   }
 
   canvasSizeDialog(): void {
@@ -1750,6 +1800,7 @@ export class App implements AppLike {
     this.layerGen++;
     this.viewport.fit();
     this.refresh();
+    this.updateTitle();
     this.statusSize.textContent = `${w} × ${h}`;
   }
 
@@ -1882,6 +1933,7 @@ export class App implements AppLike {
         void this.pushRecent(path);
         void this.deleteAutosave();
       }
+      this.updateTitle();
       this.toast(t("msg.saved", { path }));
     } catch (err) {
       this.toast(t("msg.failed", { err: String(err) }));
@@ -1944,6 +1996,22 @@ export class App implements AppLike {
     d.textContent = msg;
     document.body.appendChild(d);
     setTimeout(() => d.remove(), 2800);
+  }
+
+  /** 窗口标题：MENGAYING — 工程名 [*未保存] */
+  private updateTitle(): void {
+    const name =
+      this.state.projectPath?.split(/[\\/]/).pop() ||
+      (this.state.projectPath ? "未命名" : "未命名");
+    const title = `MENGAYING — ${name}${this.dirty ? " *" : ""}`;
+    document.title = title;
+    if (isTauri()) {
+      void import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => {
+          void getCurrentWindow().setTitle(title);
+        })
+        .catch(() => {});
+    }
   }
 
   /** 画布右键快捷参数菜单 */

@@ -432,6 +432,7 @@ export class ColorPanel {
   private hue!: HTMLInputElement;
   private hexInput!: HTMLInputElement;
   private svCanvas!: HTMLCanvasElement;
+  private rgbInputs: HTMLInputElement[] = [];
 
   constructor(private rootEl: HTMLElement, private app: App) {
     this.build();
@@ -481,6 +482,29 @@ export class ColorPanel {
     hexRow.appendChild(this.hexInput);
     this.rootEl.appendChild(hexRow);
 
+    // RGB 数字输入
+    const rgbRow = h("div", "hex-row");
+    rgbRow.append(h("span", "brush-label", "RGB"));
+    const chs = ["R", "G", "B"] as const;
+    chs.forEach((ch, ci) => {
+      const inp = document.createElement("input");
+      inp.type = "number";
+      inp.min = "0";
+      inp.max = "255";
+      inp.className = "rgb-input";
+      inp.title = ch;
+      inp.addEventListener("input", () => {
+        const [r0, g0, b0] = hexToRgb(this.app.state.fg);
+        const v = Math.min(255, Math.max(0, Number(inp.value) || 0));
+        const c = ci === 0 ? [v, g0, b0] : ci === 1 ? [r0, v, b0] : [r0, g0, v];
+        this.app.state.fg = rgbToHex(c[0], c[1], c[2]);
+        this.render();
+      });
+      this.rgbInputs.push(inp);
+      rgbRow.appendChild(inp);
+    });
+    this.rootEl.appendChild(rgbRow);
+
     const dragging = { active: false };
     const setFromSV = (e: PointerEvent) => {
       const r = this.svCanvas.getBoundingClientRect();
@@ -529,6 +553,12 @@ export class ColorPanel {
     const { h, s: sv, v } = hexToHsv(s.fg);
     this.hue.value = String(Math.round(h));
     this.hexInput.value = s.fg.replace(/^#/, "").toUpperCase();
+    const [r, g, b] = hexToRgb(s.fg);
+    if (this.rgbInputs.length === 3) {
+      this.rgbInputs[0].value = String(r);
+      this.rgbInputs[1].value = String(g);
+      this.rgbInputs[2].value = String(b);
+    }
     const ctx = this.svCanvas.getContext("2d")!;
     ctx.fillStyle = `hsl(${Math.round(h)}, 100%, 50%)`;
     ctx.fillRect(0, 0, this.svCanvas.width, this.svCanvas.height);

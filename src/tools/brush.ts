@@ -74,7 +74,8 @@ export class BrushTool extends Tool {
   drawPreview(g: CanvasRenderingContext2D): void {
     if (this.lastScreen.x < -1e8) return;
     const p = this.app.brushParams();
-    const r = Math.max(0.5, (p.size / 2) * this.app.viewport.scale);
+    // 缩小时保持最小可见半径
+    const r = Math.max(3, (p.size / 2) * this.app.viewport.scale);
     g.beginPath();
     g.arc(this.lastScreen.x, this.lastScreen.y, r, 0, Math.PI * 2);
     g.strokeStyle = "rgba(255,255,255,0.9)";
