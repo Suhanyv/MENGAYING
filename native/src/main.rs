@@ -157,6 +157,7 @@ struct App {
     last_upload: std::time::Instant,
     ink_last: Option<egui::Pos2>,
     checker_tex: Option<egui::TextureHandle>,
+    canvas_rect: egui::Rect,
     // 自动保存
     data_dir: std::path::PathBuf,
     last_change: std::time::Instant,
@@ -315,6 +316,7 @@ impl App {
             last_upload: std::time::Instant::now(),
             ink_last: None,
             checker_tex: None,
+            canvas_rect: egui::Rect::NOTHING,
             data_dir: data_dir(),
             last_change: std::time::Instant::now(),
             last_auto: std::time::Instant::now(),
@@ -431,6 +433,7 @@ impl App {
             last_upload: std::time::Instant::now(),
             ink_last: None,
             checker_tex: None,
+            canvas_rect: egui::Rect::NOTHING,
             data_dir: dd,
             last_change: std::time::Instant::now(),
             last_auto: std::time::Instant::now(),
@@ -689,6 +692,7 @@ impl App {
     fn canvas_ui(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+        self.canvas_rect = rect;
         // 底色：竖向渐变（替代纯黑）
         paint_gradient(
             ui.painter(),
@@ -1194,7 +1198,9 @@ impl App {
 
     fn right_panels(&mut self, ui: &mut egui::Ui) {
         // 颜色
-        ui.label("颜色");
+        egui::CollapsingHeader::new(egui::RichText::new("🎨 颜色").strong())
+            .default_open(true)
+            .show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label("前景");
             let mut c = egui::Color32::from_rgba_unmultiplied(self.fg.r, self.fg.g, self.fg.b, self.fg.a);
@@ -1219,10 +1225,12 @@ impl App {
                 }
             }
         });
-        ui.separator();
+        });
 
         // 画笔
-        ui.label("画笔");
+        egui::CollapsingHeader::new(egui::RichText::new("🖌 画笔").strong())
+            .default_open(true)
+            .show(ui, |ui| {
         ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=400.0).text("大小"));
         ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=1.0).text("硬度"));
         ui.add(egui::Slider::new(&mut self.brush_opacity, 0.0..=1.0).text("不透明度"));
@@ -1293,10 +1301,12 @@ impl App {
                     ui.selectable_value(&mut self.pressure_curve, v, name);
                 }
             });
-        ui.separator();
+        });
 
         // 图层
-        ui.label("图层");
+        egui::CollapsingHeader::new(egui::RichText::new("🧱 图层").strong())
+            .default_open(true)
+            .show(ui, |ui| {
         ui.horizontal(|ui| {
             if ui.button("＋ 添加").clicked() {
                 self.eng.history.begin(&self.eng.doc);
@@ -1358,10 +1368,12 @@ impl App {
                 });
             }
         });
-        ui.separator();
+        });
 
         // 历史
-        ui.label("历史");
+        egui::CollapsingHeader::new(egui::RichText::new("🕘 历史").strong())
+            .default_open(true)
+            .show(ui, |ui| {
         let labels = self.eng.history.undo_labels();
         let depth = labels.len();
         egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
@@ -1379,6 +1391,60 @@ impl App {
                 ui.label(egui::RichText::new("（空）").weak());
             }
         });
+        });
+
+        // 导航缩略图
+        egui::CollapsingHeader::new(egui::RichText::new("🗺 导航").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 150.0), egui::Sense::click());
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(29, 31, 44));
+                let tex_id = self.tex.as_ref().map(|t| t.id());
+                if let Some(tex_id) = tex_id {
+                    let dw = self.eng.doc.w as f32;
+                    let dh = self.eng.doc.h as f32;
+                    let s = ((rect.width() - 8.0) / dw).min((rect.height() - 8.0) / dh).max(0.01);
+                    let tw = dw * s;
+                    let th = dh * s;
+                    let ox = rect.left() + (rect.width() - tw) / 2.0;
+                    let oy = rect.top() + (rect.height() - th) / 2.0;
+                    let ir = egui::Rect::from_min_size(egui::pos2(ox, oy), egui::vec2(tw, th));
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    painter.image(tex_id, ir, uv, egui::Color32::WHITE);
+                    // 视口框
+                    let k = s / self.view.scale;
+                    let vx = ox - self.view.off.x * k;
+                    let vy = oy - self.view.off.y * k;
+                    let vw = (self.canvas_rect.width() * k).clamp(2.0, tw);
+                    let vh = (self.canvas_rect.height() * k).clamp(2.0, th);
+                    painter.rect_stroke(
+                        egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh)),
+                        0.0,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(245, 110, 170)),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                // 点击定位
+                if resp.clicked() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let dw = self.eng.doc.w as f32;
+                        let dh = self.eng.doc.h as f32;
+                        let s = ((rect.width() - 8.0) / dw).min((rect.height() - 8.0) / dh).max(0.01);
+                        let tw = dw * s;
+                        let th = dh * s;
+                        let ox = rect.left() + (rect.width() - tw) / 2.0;
+                        let oy = rect.top() + (rect.height() - th) / 2.0;
+                        let fx = ((p.x - ox) / tw).clamp(0.0, 1.0);
+                        let fy = ((p.y - oy) / th).clamp(0.0, 1.0);
+                        self.view.off = egui::vec2(
+                            self.canvas_rect.center().x - fx * dw * self.view.scale,
+                            self.canvas_rect.center().y - fy * dh * self.view.scale,
+                        );
+                    }
+                }
+            });
     }
 
     fn menu(&mut self, ui: &mut egui::Ui) {
@@ -1579,13 +1645,15 @@ impl eframe::App for App {
 
         egui::SidePanel::right("panels")
             .resizable(true)
-            .default_width(250.0)
+            .default_width(280.0)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(4.0);
-                    self.right_panels(ui);
-                    ui.add_space(20.0);
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        self.right_panels(ui);
+                        ui.add_space(20.0);
+                    });
             });
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
