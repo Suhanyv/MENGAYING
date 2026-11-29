@@ -36,6 +36,12 @@ impl Mask {
         self.data[self.idx(x, y)] != 0
     }
 
+    /// 灰度值（0..255，羽化后中间值参与合成 alpha 计算）
+    #[inline]
+    pub fn value(&self, x: u32, y: u32) -> u8 {
+        self.data[self.idx(x, y)]
+    }
+
     #[inline]
     pub fn set(&mut self, x: u32, y: u32, v: bool) {
         let i = self.idx(x, y);

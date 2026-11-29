@@ -612,6 +612,32 @@ input[type="range"] {
   line-height: 1.6;
 }
 
+.help-modal {
+  min-width: 420px;
+  max-width: 520px;
+}
+
+.help-grid {
+  display: grid;
+  grid-template-columns: 1fr 120px;
+  gap: 3px 12px;
+  max-height: 60vh;
+  overflow-y: auto;
+  font-size: 12px;
+  padding: 2px 0;
+}
+
+.help-grid span {
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.help-key {
+  text-align: right;
+  color: var(--accent);
+  font-family: Consolas, monospace;
+}
+
 .modal-fields {
   display: flex;
   flex-direction: column;

@@ -154,7 +154,7 @@ export class LayersPanel {
       cv.className = "layer-thumb";
       cv.width = 44;
       cv.height = 34;
-      drawThumb(cv, eng.layerThumbnail(i, 88));
+      drawThumb(cv, this.app.getLayerThumbnail(i));
 
       const meta = h("div", "layer-meta");
       const name = h("span", "layer-name", eng.layerName(i) || `#${i}`);

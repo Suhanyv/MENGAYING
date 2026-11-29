@@ -9,7 +9,9 @@ export class WandTool extends Tool {
   onPointerDown(e: PointerEvent, doc: Vec2): void {
     if (e.button !== 0) return;
     const mode = this.app.selModeFromEvent(e);
+    // Shift = 非连续（全图同色）；Alt = 取样所有图层（合并图）
     const nonContiguous = e.shiftKey && !e.altKey;
-    this.app.applySelWand(doc.x, doc.y, nonContiguous, mode);
+    const sampleMerged = e.altKey;
+    this.app.applySelWand(doc.x, doc.y, nonContiguous, sampleMerged, mode);
   }
 }

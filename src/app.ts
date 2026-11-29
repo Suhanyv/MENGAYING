@@ -137,6 +137,8 @@ export class App implements AppLike {
   private firstLayout = true;
   private dirty = false;
   private autosaveTimer = 0;
+  private layerGen = 0;
+  private thumbCache = new Map<string, { w: number; h: number; data: Uint8Array }>();
 
   // DOM
   private menubarSlot!: HTMLElement;
@@ -417,7 +419,10 @@ export class App implements AppLike {
     this.engine.historyBegin();
     fn();
     const changed = this.engine.historyCommit(label);
-    if (changed) this.dirty = true;
+    if (changed) {
+      this.dirty = true;
+      this.layerGen++;
+    }
     this.refresh();
   }
 
@@ -425,12 +430,24 @@ export class App implements AppLike {
 
   brushParams(): BrushParams {
     const [r, g, b] = hexToRgb(this.state.fg);
+    const isErase = this.penErase || this.activeTool.id === "eraser";
+    // PS 行为：在背景层上擦除 = 涂背景色
+    if (isErase && this.state.activeLayer === 0) {
+      const [br, bg, bb] = hexToRgb(this.state.bg);
+      return {
+        size: this.state.brushSize,
+        hardness: this.state.brushHardness,
+        opacity: this.state.brushOpacity,
+        color: packColor(br, bg, bb),
+        erase: false,
+      };
+    }
     return {
       size: this.state.brushSize,
       hardness: this.state.brushHardness,
       opacity: this.state.brushOpacity,
       color: packColor(r, g, b),
-      erase: this.penErase || this.activeTool.id === "eraser",
+      erase: isErase,
     };
   }
 
@@ -466,7 +483,10 @@ export class App implements AppLike {
       this.engine.brushEnd();
     }
     const changed = this.engine.historyCommit(label ?? (this.state.maskEditing ? t("mask.edit") : t("tool.brush")));
-    if (changed) this.dirty = true;
+    if (changed) {
+      this.dirty = true;
+      this.layerGen++;
+    }
     this.refresh();
   }
 
@@ -545,8 +565,8 @@ export class App implements AppLike {
     this.refreshSelection();
   }
 
-  applySelWand(x: number, y: number, nonContiguous: boolean, _mode: number): void {
-    this.engine.selWand(this.state.activeLayer, x, y, this.state.wandTolerance, !nonContiguous, false);
+  applySelWand(x: number, y: number, nonContiguous: boolean, sampleMerged: boolean, _mode: number): void {
+    this.engine.selWand(this.state.activeLayer, x, y, this.state.wandTolerance, !nonContiguous, sampleMerged);
     this.refreshSelection();
   }
 
@@ -729,6 +749,17 @@ export class App implements AppLike {
     ta.focus();
   }
 
+  /** 带缓存的图层缩略图（文档版本号失效） */
+  getLayerThumbnail(idx: number): { w: number; h: number; data: Uint8Array } {
+    const key = `${this.layerGen}:${idx}`;
+    const hit = this.thumbCache.get(key);
+    if (hit) return hit;
+    const t = this.engine.layerThumbnail(idx, 88);
+    if (this.thumbCache.size > 800) this.thumbCache.clear();
+    this.thumbCache.set(key, t);
+    return t;
+  }
+
   // ================= 蒙版 =================
 
   refreshMaskStatus(): void {
@@ -872,6 +903,7 @@ export class App implements AppLike {
     this.state.activeLayer = Math.max(0, this.engine.layerCount() - 1);
     this.state.maskEditing = false;
     this.refreshMaskStatus();
+    this.layerGen++;
     this.viewport.fit();
     this.refresh();
     this.statusSize.textContent = `${w} × ${h}`;
@@ -1034,6 +1066,8 @@ export class App implements AppLike {
           { key: "all", label: t("select.all"), shortcut: "Ctrl+A", action: () => this.selectAll() },
           { key: "none", label: t("select.none"), shortcut: "Ctrl+D", action: () => this.selectNone() },
           { key: "invert", label: t("select.invert"), shortcut: "Ctrl+Shift+I", action: () => this.selectInvert() },
+          "sep",
+          { key: "feather", label: t("select.feather"), action: () => this.featherDialog() },
         ],
       },
       {
@@ -1077,6 +1111,7 @@ export class App implements AppLike {
   undo(): void {
     this.engine.historyCancel();
     if (this.engine.historyUndo()) {
+      this.layerGen++;
       this.ensureMaskState();
       this.refresh();
     }
@@ -1085,6 +1120,7 @@ export class App implements AppLike {
   redo(): void {
     this.engine.historyCancel();
     if (this.engine.historyRedo()) {
+      this.layerGen++;
       this.ensureMaskState();
       this.refresh();
     }
@@ -1174,7 +1210,7 @@ export class App implements AppLike {
     void e;
   }
 
-  private handleTransformMove(doc: Vec2): void {
+  private handleTransformMove(doc: Vec2, shift: boolean): void {
     const s = this.transformState!;
     if (!this.transformMode) return;
     if (this.transformMode === "move") {
@@ -1183,17 +1219,27 @@ export class App implements AppLike {
       this.transformLast = doc;
     } else if (this.transformMode === "scale") {
       const c = { x: s.center.x + s.tx, y: s.center.y + s.ty };
-      const d = Math.hypot(doc.x - c.x, doc.y - c.y);
-      if (d < 1e-3) return;
-      // 距中心距离比 → 统一缩放（可预测的手感）
-      const k = d / Math.max(1e-3, this.transformStartDist);
-      const ns = Math.min(100, Math.max(0.01, s.sx * k));
-      s.sx = ns;
-      s.sy = ns;
+      const ox = Math.abs(doc.x - c.x);
+      const oy = Math.abs(doc.y - c.y);
+      if (ox < 1e-3 && oy < 1e-3) return;
+      if (shift) {
+        // Shift：按距离比锁定等比
+        const d = Math.hypot(ox, oy);
+        const k = d / Math.max(1e-3, this.transformStartDist);
+        const ns = Math.min(100, Math.max(0.01, s.sx * k));
+        s.sx = ns;
+        s.sy = ns;
+      } else {
+        // 自由：按轴分解非等比缩放
+        const hw = Math.max(1e-3, s.box.w / 2);
+        const hh = Math.max(1e-3, s.box.h / 2);
+        s.sx = Math.min(100, Math.max(0.01, ox / hw));
+        s.sy = Math.min(100, Math.max(0.01, oy / hh));
+      }
     } else if (this.transformMode === "rotate") {
       const c = { x: s.center.x + s.tx, y: s.center.y + s.ty };
-      const ang = Math.atan2(doc.y - c.y, doc.x - c.x);
-      s.rot = ang - this.transformStartAngle;
+      const ang = Math.atan2(doc.y - c.y, doc.x - c.x) - this.transformStartAngle;
+      s.rot = shift ? Math.round(ang / (Math.PI / 12)) * (Math.PI / 12) : ang;
     }
   }
 
@@ -1344,6 +1390,67 @@ export class App implements AppLike {
   selectInvert(): void {
     this.engine.selInvert();
     this.refreshSelection();
+  }
+
+  featherDialog(): void {
+    if (!this.engine.selActive()) return;
+    showModal({
+      title: t("select.feather"),
+      fields: [{ key: "r", label: t("dialog.featherRadius"), type: "number", value: 5, min: 0.5, max: 50, step: 0.5 }],
+      onSubmit: (v) => {
+        this.engine.selFeather(Number(v.r));
+        this.refreshSelection();
+      },
+    });
+  }
+
+  showShortcutHelp(): void {
+    const rows: [string, string][] = [
+      ["tool.brush", "B"], ["tool.eraser", "E"], ["tool.eyedropper", "I"],
+      ["tool.rectSel", "M"], ["tool.ellipseSel", "O"], ["tool.lasso", "L"],
+      ["tool.wand", "W"], ["tool.text", "T"], ["tool.move", "V"],
+      ["tool.bucket", "G"], ["tool.gradient", "Q"], ["tool.crop", "C"],
+      ["tool.hand", "H"], ["tool.zoom", "Z"],
+      ["edit.undo", "Ctrl+Z"], ["edit.redo", "Ctrl+Y"],
+      ["edit.cut", "Ctrl+X"], ["edit.copy", "Ctrl+C"], ["edit.paste", "Ctrl+V"],
+      ["edit.freeTransform", "Ctrl+T"], ["edit.clearSel", "Delete"],
+      ["select.all", "Ctrl+A"], ["select.none", "Ctrl+D"], ["select.invert", "Ctrl+Shift+I"],
+      ["file.new", "Ctrl+N"], ["file.open", "Ctrl+O"],
+      ["file.saveProject", "Ctrl+S"], ["file.exportPng", "Ctrl+E"],
+      ["view.fit", "Ctrl+0"], ["view.actual", "Ctrl+1"],
+      ["help.shortcuts", "F1"],
+    ];
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    const box = document.createElement("div");
+    box.className = "modal help-modal";
+    const h = document.createElement("h3");
+    h.className = "modal-title";
+    h.textContent = t("help.shortcuts");
+    const grid = document.createElement("div");
+    grid.className = "help-grid";
+    for (const [key, sc] of rows) {
+      const lab = document.createElement("span");
+      lab.textContent = t(key).replace(/\s*\(.\)$/, "");
+      const k = document.createElement("span");
+      k.className = "help-key";
+      k.textContent = sc;
+      grid.append(lab, k);
+    }
+    box.append(h, grid);
+    mask.appendChild(box);
+    const close = () => mask.remove();
+    mask.addEventListener("mousedown", (e) => {
+      if (e.target === mask) close();
+    });
+    document.body.appendChild(mask);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" || e.key === "F1") {
+        close();
+        document.removeEventListener("keydown", onKey);
+      }
+    };
+    document.addEventListener("keydown", onKey);
   }
 
   clearSelectionContent(): void {
@@ -1572,6 +1679,7 @@ export class App implements AppLike {
     this.state.maskEditing = false;
     this.refreshMaskStatus();
     this.state.projectPath = null;
+    this.layerGen++;
     this.viewport.fit();
     this.refresh();
     this.statusSize.textContent = `${w} × ${h}`;
@@ -1897,7 +2005,7 @@ export class App implements AppLike {
         const p = this.posFromEvent(ce);
         this.lastMouseDoc = p.doc;
         if (this.transformState) {
-          this.handleTransformMove(p.doc);
+          this.handleTransformMove(p.doc, ce.shiftKey);
           continue;
         }
         if (this.panState) {
@@ -1954,6 +2062,11 @@ export class App implements AppLike {
       if (this.activeTool.onKeyDown(e)) return;
       const k = e.key.toLowerCase();
       const ctrl = e.ctrlKey || e.metaKey;
+      if (k === "f1" || (!ctrl && k === "?")) {
+        e.preventDefault();
+        this.showShortcutHelp();
+        return;
+      }
       if (this.transformState) {
         if (k === "enter") {
           e.preventDefault();

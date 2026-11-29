@@ -32,7 +32,8 @@ export interface AppLike {
   refreshSelection(): void;
   applySelShape(kind: 0 | 1, a: Vec2, b: Vec2, mode: number): void;
   applySelLasso(pts: Vec2[], mode: number): void;
-  applySelWand(x: number, y: number, nonContiguous: boolean, mode: number): void;
+  applySelWand(x: number, y: number, nonContiguous: boolean, sampleMerged: boolean, mode: number): void;
+  getLayerThumbnail(idx: number): { w: number; h: number; data: Uint8Array };
   sampleColorAt(x: number, y: number): [number, number, number] | null;
   openTextEditor(x: number, y: number, editExisting?: boolean): void;
   selModeFromEvent(e: PointerEvent | KeyboardEvent): number;

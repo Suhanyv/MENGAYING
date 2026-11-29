@@ -71,7 +71,7 @@ pub fn over_raster(dst: &mut Raster, src: &Raster, mode: BlendMode, opacity: f32
             for x in 0..w {
                 let mut sa = src.get(x, y).a as f32 / 255.0 * alpha_scale;
                 if let Some(m) = mask {
-                    sa *= m.get(x, y) as u8 as f32 / 255.0;
+                    sa *= m.value(x, y) as f32 / 255.0;
                 }
                 if sa <= 0.0 {
                     continue;
@@ -94,7 +94,7 @@ pub fn over_raster(dst: &mut Raster, src: &Raster, mode: BlendMode, opacity: f32
             let s = src.get(x, y);
             let mut sa = s.a as f32 / 255.0 * alpha_scale;
             if let Some(m) = mask {
-                sa *= m.get(x, y) as u8 as f32 / 255.0;
+                sa *= m.value(x, y) as f32 / 255.0;
             }
             if sa <= 0.0 {
                 continue;

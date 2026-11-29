@@ -813,6 +813,17 @@ pub extern "C" fn mya_sel_invert(e: u32) -> u32 {
     .unwrap_or(0)
 }
 
+/// 选区羽化（radius 像素）
+#[no_mangle]
+pub extern "C" fn mya_sel_feather(e: u32, radius: f32) -> u32 {
+    with_engine(e, |eng| {
+        selection::feather(&mut eng.doc.selection, radius);
+        sel_refresh(eng);
+        1
+    })
+    .unwrap_or(0)
+}
+
 #[no_mangle]
 pub extern "C" fn mya_sel_shape(
     e: u32,

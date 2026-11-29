@@ -165,8 +165,7 @@ pub fn clear_pixels(raster: &mut Raster, mask: &Mask) {
 }
 
 /// 用颜色填充选区内像素
-pub fn fill_pixels(raster: &mut Raster, mask: &Mask, color: Rgba) {
-    let sa = color.a as f32 / 255.0;
+pub fn fill_pixels(raster: &mut Raster, mask: &Mask, color: Rgba) {    let sa = color.a as f32 / 255.0;
     for y in 0..raster.h {
         for x in 0..raster.w {
             if mask.get(x, y) {
@@ -192,4 +191,42 @@ pub fn fill_pixels(raster: &mut Raster, mask: &Mask, color: Rgba) {
             }
         }
     }
+}
+
+/// 选区羽化：对掩码做三次盒式模糊（产生 0..255 中间值，合成时自然过渡）
+pub fn feather(mask: &mut Mask, radius: f32) {
+    let win = (radius.max(0.0).round() as i64).clamp(0, 64);
+    if win == 0 {
+        return;
+    }
+    let (w, h) = (mask.w as i64, mask.h as i64);
+    let mut a = mask.data.clone();
+    let mut b = vec![0u8; a.len()];
+    for _pass in 0..3 {
+        // 水平
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0u32;
+                for dx in -win..=win {
+                    let sx = (x + dx).clamp(0, w - 1);
+                    acc += a[(y * w + sx) as usize] as u32;
+                }
+                b[(y * w + x) as usize] = (acc / (win * 2 + 1) as u32) as u8;
+            }
+        }
+        std::mem::swap(&mut a, &mut b);
+        // 垂直
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0u32;
+                for dy in -win..=win {
+                    let sy = (y + dy).clamp(0, h - 1);
+                    acc += a[(sy * w + x) as usize] as u32;
+                }
+                b[(y * w + x) as usize] = (acc / (win * 2 + 1) as u32) as u8;
+            }
+        }
+        std::mem::swap(&mut a, &mut b);
+    }
+    mask.data = a;
 }

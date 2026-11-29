@@ -56,6 +56,7 @@ export interface WasmExports {
   mya_sel_set_none(e: number): number;
   mya_sel_set_all(e: number): number;
   mya_sel_invert(e: number): number;
+  mya_sel_feather(e: number, radius: number): number;
   mya_sel_shape(e: number, kind: number, x0: number, y0: number, x1: number, y1: number, mode: number): number;
   mya_sel_lasso(e: number, ptsPtr: number, ptsCount: number, mode: number): number;
   mya_sel_wand(
@@ -453,6 +454,10 @@ export class Engine {
 
   selInvert(): void {
     this.ex.mya_sel_invert(this.id);
+  }
+
+  selFeather(radius: number): void {
+    this.ex.mya_sel_feather(this.id, radius);
   }
 
   selShape(kind: 0 | 1, x0: number, y0: number, x1: number, y1: number, mode: number): void {
