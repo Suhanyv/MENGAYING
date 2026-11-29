@@ -199,6 +199,7 @@ struct App {
     // 诊断
     last_frame_ms: f32,
     frame_count: u64,
+    show_nav: bool,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -505,6 +506,7 @@ impl App {
             open_pending: false,
             last_frame_ms: 0.0,
             frame_count: 0,
+            show_nav: true,
         }
     }
 
@@ -671,6 +673,7 @@ impl App {
             open_pending: false,
             last_frame_ms: 0.0,
             frame_count: 0,
+            show_nav: true,
         };
     }
 
@@ -1735,10 +1738,23 @@ impl App {
         });
         });
 
-        // 导航缩略图
+        // 导航缩略图（可停用；作画时自动暂停）
         egui::CollapsingHeader::new(egui::RichText::new("🗺 导航").strong())
-            .default_open(true)
+            .default_open(self.show_nav)
             .show(ui, |ui| {
+                if !self.show_nav {
+                    if ui.button("导航已停用（点击启用）").clicked() {
+                        self.show_nav = true;
+                    }
+                    return;
+                }
+                if ui.button("停用导航").clicked() {
+                    self.show_nav = false;
+                }
+                if self.drawing {
+                    ui.label("作画中已暂停…");
+                    return;
+                }
                 let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 150.0), egui::Sense::click());
                 let painter = ui.painter().with_clip_rect(rect);
@@ -2047,13 +2063,14 @@ impl eframe::App for App {
         }
 
         if self.show_right {
-            // 作画时右侧面板降频（每 3 帧刷新一次），减少卡顿
+            // 作画时右侧面板内容暂停渲染（约 4 帧/秒），画布区域不变
             self.frame_count += 1;
-            if !self.drawing || self.frame_count % 3 == 0 {
-                let resp = egui::SidePanel::right("panels")
-                    .resizable(true)
-                    .default_width(self.right_width)
-                    .show(ctx, |ui| {
+            let render_content = !self.drawing || self.frame_count % 15 == 0;
+            let resp = egui::SidePanel::right("panels")
+                .resizable(true)
+                .default_width(self.right_width)
+                .show(ctx, |ui| {
+                    if render_content {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -2061,12 +2078,12 @@ impl eframe::App for App {
                                 self.right_panels(ui);
                                 ui.add_space(20.0);
                             });
-                    });
-                let w = resp.response.rect.width();
-                if (w - self.right_width).abs() > 1.0 {
-                    self.right_width = w;
-                    self.save_panels();
-                }
+                    }
+                });
+            let w = resp.response.rect.width();
+            if (w - self.right_width).abs() > 1.0 {
+                self.right_width = w;
+                self.save_panels();
             }
         }
 
