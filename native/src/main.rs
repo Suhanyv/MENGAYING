@@ -149,6 +149,7 @@ struct App {
     stroke_rx: u32,
     stroke_ry: u32,
     stroke_idx: usize,
+    stroke_above_empty: bool,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -489,6 +490,7 @@ impl App {
             stroke_rx: 1,
             stroke_ry: 1,
             stroke_idx: usize::MAX,
+            stroke_above_empty: true,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -686,6 +688,7 @@ impl App {
             stroke_rx: 1,
             stroke_ry: 1,
             stroke_idx: usize::MAX,
+            stroke_above_empty: true,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -926,7 +929,7 @@ impl App {
     }
 
     /// 笔画期间：只合成脏区域（base/above 用拆分缓存，活动层区域叠加）+ 局部上传
-    fn refresh_split_region(&mut self, idx: usize, _bbox: [i32; 4]) {
+    fn refresh_split_region(&mut self, idx: usize, bbox: [i32; 4]) {
         let t0 = std::time::Instant::now();
         // 大文档笔画期间用半分辨率合成（4 倍降数据量），收笔后恢复全分辨率
         let (w, h) = (self.eng.doc.w, self.eng.doc.h);
@@ -960,6 +963,7 @@ impl App {
                 rx,
                 ry,
             );
+            self.stroke_above_empty = !above.px.chunks_exact(4).any(|p| p[3] > 0);
             self.stroke_base = Some(base);
             self.stroke_above = Some(above);
             self.stroke_out = Some(Raster::new(sw, sh));
@@ -972,7 +976,6 @@ impl App {
             let Some(above) = &self.stroke_above else { return };
             let Some(out) = &mut self.stroke_out else { return };
             let base_px = &base.px;
-            let above_px = &above.px;
             let rx = self.stroke_rx;
             let ry = self.stroke_ry;
             let w2 = out.w as usize;
@@ -981,9 +984,14 @@ impl App {
             out.px.copy_from_slice(base_px);
             self.copy_ms = t_copy.elapsed().as_secs_f32() * 1000.0;
             let t_blend = std::time::Instant::now();
+            // 区域（缩放后半分辨率网格）：只混合笔迹包围盒
+            let bx0 = (bbox[0].max(0) as u32) / rx;
+            let by0 = (bbox[1].max(0) as u32) / ry;
+            let bx1 = (((bbox[2].max(0) as u32) / rx) + 2).min(out.w);
+            let by1 = (((bbox[3].max(0) as u32) / ry) + 2).min(out.h);
             if let Some(l) = self.eng.doc.layers.get(idx) {
                 if l.visible {
-                    mengaying_engine::composite::over_raster_sampled(
+                    mengaying_engine::composite::over_raster_sampled_region(
                         out,
                         &l.raster,
                         l.blend,
@@ -991,21 +999,26 @@ impl App {
                         l.mask.as_ref(),
                         rx,
                         ry,
+                        bx0,
+                        by0,
+                        bx1,
+                        by1,
                     );
                 }
             }
-            {
-                let above_raster = Raster {
-                    w: out.w,
-                    h: out.h,
-                    px: above_px.clone(),
-                };
-                mengaying_engine::composite::over_raster(
+            if !self.stroke_above_empty {
+                mengaying_engine::composite::over_raster_sampled_region(
                     out,
-                    &above_raster,
+                    above,
                     mengaying_engine::types::BlendMode::Normal,
                     1.0,
                     None,
+                    rx,
+                    ry,
+                    bx0,
+                    by0,
+                    bx1,
+                    by1,
                 );
             }
             self.blend_ms = t_blend.elapsed().as_secs_f32() * 1000.0;
