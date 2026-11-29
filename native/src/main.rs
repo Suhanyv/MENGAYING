@@ -193,10 +193,19 @@ struct App {
     show_left: bool,
     show_right: bool,
     right_width: f32,
+    // 应用内确认框
+    confirm: Option<Confirm>,
+    open_pending: bool,
 }
 
 fn next_id(doc: &Document) -> u32 {
     doc.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1
+}
+
+/// 应用内确认框（替代系统阻塞对话框）
+enum Confirm {
+    NewDoc,
+    Restore { bytes: Vec<u8> },
 }
 
 /// 竖向渐变（顶点色插值）
@@ -386,6 +395,8 @@ impl App {
             show_left,
             show_right,
             right_width,
+            confirm: None,
+            open_pending: false,
         }
     }
 
@@ -548,6 +559,8 @@ impl App {
             show_left: self.show_left,
             show_right: self.show_right,
             right_width: self.right_width,
+            confirm: None,
+            open_pending: false,
         };
     }
 
@@ -634,18 +647,6 @@ impl App {
                 .map(|_| self.status = "已导出 PNG".to_owned())
                 .map_err(|e| self.status = format!("导出失败: {e}"));
         }
-    }
-
-    fn confirm_discard(&self) -> bool {
-        if !self.dirty {
-            return true;
-        }
-        rfd::MessageDialog::new()
-            .set_title("MENGAYING")
-            .set_description("当前文档有未保存修改，确定放弃？")
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes
     }
 
     // ---------- 笔画 ----------
@@ -1718,12 +1719,21 @@ impl App {
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("文件", |ui| {
-                if ui.button("新建").clicked() && self.confirm_discard() {
-                    self.new_doc();
+                if ui.button("新建").clicked() {
+                    if self.dirty {
+                        self.confirm = Some(Confirm::NewDoc);
+                    } else {
+                        self.new_doc();
+                    }
                     ui.close_menu();
                 }
-                if ui.button("打开…").clicked() && self.confirm_discard() {
-                    self.open_action();
+                if ui.button("打开…").clicked() {
+                    if self.dirty {
+                        self.confirm = Some(Confirm::NewDoc);
+                        self.open_pending = true;
+                    } else {
+                        self.open_action();
+                    }
                     ui.close_menu();
                 }
                 if ui.button("保存").clicked() {
@@ -2017,24 +2027,13 @@ impl eframe::App for App {
 
         self.dialogs(ctx);
 
-        // 启动时检查自动保存
+        // 启动时检查自动保存（应用内确认框）
         if !self.restore_checked {
             self.restore_checked = true;
             let autosave = self.data_dir.join("autosave.mya");
             if autosave.exists() {
                 if let Ok(bytes) = std::fs::read(&autosave) {
-                    if let Some(doc) = Document::from_bytes(&bytes) {
-                        let yes = rfd::MessageDialog::new()
-                            .set_title("MENGAYING")
-                            .set_description("检测到自动保存的工程，是否恢复？")
-                            .set_buttons(rfd::MessageButtons::YesNo)
-                            .show()
-                            == rfd::MessageDialogResult::Yes;
-                        if yes {
-                            self.load_into(doc);
-                            self.status = "已恢复自动保存".to_owned();
-                        }
-                    }
+                    self.confirm = Some(Confirm::Restore { bytes });
                 }
             }
         }
@@ -2289,6 +2288,52 @@ impl App {
                 });
             if !open {
                 self.show_help = false;
+            }
+        }
+
+        // 应用内确认框（egui 模态，不阻塞消息循环）
+        if self.confirm.is_some() {
+            let is_new = matches!(self.confirm, Some(Confirm::NewDoc));
+            let mut do_yes = false;
+            let modal = egui::Modal::new(egui::Id::new("confirm_modal")).show(ctx, |ui| {
+                ui.set_width(320.0);
+                if is_new {
+                    ui.label("当前文档有未保存的修改，确定放弃？");
+                } else {
+                    ui.label("检测到自动保存的工程，是否恢复？");
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let yes = if is_new { "放弃修改" } else { "恢复" };
+                    if ui.button(yes).clicked() {
+                        do_yes = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        self.confirm = None;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm = None;
+            }
+            if do_yes {
+                match self.confirm.take() {
+                    Some(Confirm::NewDoc) => {
+                        if self.open_pending {
+                            self.open_pending = false;
+                            self.open_action();
+                        } else {
+                            self.new_doc();
+                        }
+                    }
+                    Some(Confirm::Restore { bytes }) => {
+                        if let Some(doc) = Document::from_bytes(&bytes) {
+                            self.load_into(doc);
+                            self.status = "已恢复自动保存".to_owned();
+                        }
+                    }
+                    None => {}
+                }
             }
         }
     }
