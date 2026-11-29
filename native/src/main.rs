@@ -198,6 +198,7 @@ struct App {
     open_pending: bool,
     // 诊断
     last_frame_ms: f32,
+    frame_count: u64,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -222,11 +223,10 @@ fn paint_gradient(p: &egui::Painter, rect: egui::Rect, top: egui::Color32, botto
     p.add(egui::Shape::mesh(mesh));
 }
 
-/// 绘制文档（投影 + 棋盘格 + 旋转纹理 + 边框）
-fn draw_doc(
+/// 绘制文档底衬（投影 + 棋盘格 + 边框；笔迹重绘路径不重复画这些）
+fn draw_doc_base(
     ui: &egui::Ui,
     view: &View,
-    tex: egui::TextureId,
     checker: Option<egui::TextureId>,
     doc_w: f32,
     doc_h: f32,
@@ -258,7 +258,7 @@ fn draw_doc(
         mesh.add_triangle(0, 2, 3);
         ui.painter().add(egui::Shape::mesh(mesh));
     }
-    // 透明区域棋盘格（旋转包围盒内，裁剪）
+    // 透明区域棋盘格（64px 大瓦片，减少绘制量）
     if let Some(ct) = checker {
         let clipped = ui.painter().with_clip_rect(aabb);
         let mut y = aabb.top().floor();
@@ -266,38 +266,17 @@ fn draw_doc(
             let mut x = aabb.left().floor();
             while x < aabb.right() {
                 let tile =
-                    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(32.0, 32.0));
+                    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(64.0, 64.0));
                 clipped.image(
                     ct,
                     tile,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-                x += 32.0;
+                x += 64.0;
             }
-            y += 32.0;
+            y += 64.0;
         }
-    }
-    // 文档纹理（四角直接映射 UV）
-    {
-        let mut mesh = egui::Mesh::with_texture(tex);
-        let uvs = [
-            egui::pos2(0.0, 0.0),
-            egui::pos2(1.0, 0.0),
-            egui::pos2(1.0, 1.0),
-            egui::pos2(0.0, 1.0),
-        ];
-        let pts = [p0, p1, p2, p3];
-        for i in 0..4 {
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pts[i],
-                uv: uvs[i],
-                color: egui::Color32::WHITE,
-            });
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        ui.painter().add(egui::Shape::mesh(mesh));
     }
     // 旋转边框
     let stroke = egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92));
@@ -306,6 +285,45 @@ fn draw_doc(
     p.line_segment([p1, p2], stroke);
     p.line_segment([p2, p3], stroke);
     p.line_segment([p3, p0], stroke);
+}
+
+/// 绘制文档纹理四边形（笔迹重绘路径只画这一层）
+fn draw_doc_quad(ui: &egui::Ui, view: &View, tex: egui::TextureId, doc_w: f32, doc_h: f32) {
+    let p0 = view.doc_to_screen(egui::pos2(0.0, 0.0));
+    let p1 = view.doc_to_screen(egui::pos2(doc_w, 0.0));
+    let p2 = view.doc_to_screen(egui::pos2(doc_w, doc_h));
+    let p3 = view.doc_to_screen(egui::pos2(0.0, doc_h));
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let uvs = [
+        egui::pos2(0.0, 0.0),
+        egui::pos2(1.0, 0.0),
+        egui::pos2(1.0, 1.0),
+        egui::pos2(0.0, 1.0),
+    ];
+    let pts = [p0, p1, p2, p3];
+    for i in 0..4 {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pts[i],
+            uv: uvs[i],
+            color: egui::Color32::WHITE,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// 绘制文档（底衬 + 纹理）
+fn draw_doc(
+    ui: &egui::Ui,
+    view: &View,
+    tex: egui::TextureId,
+    checker: Option<egui::TextureId>,
+    doc_w: f32,
+    doc_h: f32,
+) {
+    draw_doc_base(ui, view, checker, doc_w, doc_h);
+    draw_doc_quad(ui, view, tex, doc_w, doc_h);
 }
 
 /// 旋转绘制纹理（四顶点 + UV 映射）
@@ -486,6 +504,7 @@ impl App {
             confirm: None,
             open_pending: false,
             last_frame_ms: 0.0,
+            frame_count: 0,
         }
     }
 
@@ -651,6 +670,7 @@ impl App {
             confirm: None,
             open_pending: false,
             last_frame_ms: 0.0,
+            frame_count: 0,
         };
     }
 
@@ -1023,9 +1043,9 @@ impl App {
                 self.upload_tex(ui.ctx());
                 self.last_upload = std::time::Instant::now();
                 if let Some(t) = &self.tex {
-                    let checker = self.checker_tex.as_ref().map(|c| c.id());
                     let (dw, dh) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
-                    draw_doc(ui, &self.view, t.id(), checker, dw, dh);
+                    // 只重画纹理层（底衬/棋盘格/边框本帧已画过）
+                    draw_doc_quad(ui, &self.view, t.id(), dw, dh);
                 }
                 ui.ctx().request_repaint();
             }
@@ -1991,22 +2011,26 @@ impl eframe::App for App {
         }
 
         if self.show_right {
-            let resp = egui::SidePanel::right("panels")
-                .resizable(true)
-                .default_width(self.right_width)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            self.right_panels(ui);
-                            ui.add_space(20.0);
-                        });
-                });
-            let w = resp.response.rect.width();
-            if (w - self.right_width).abs() > 1.0 {
-                self.right_width = w;
-                self.save_panels();
+            // 作画时右侧面板降频（每 3 帧刷新一次），减少卡顿
+            self.frame_count += 1;
+            if !self.drawing || self.frame_count % 3 == 0 {
+                let resp = egui::SidePanel::right("panels")
+                    .resizable(true)
+                    .default_width(self.right_width)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                self.right_panels(ui);
+                                ui.add_space(20.0);
+                            });
+                    });
+                let w = resp.response.rect.width();
+                if (w - self.right_width).abs() > 1.0 {
+                    self.right_width = w;
+                    self.save_panels();
+                }
             }
         }
 
