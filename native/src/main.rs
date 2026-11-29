@@ -964,6 +964,12 @@ impl App {
 
         // 画笔/橡皮
         if matches!(self.tool, Tool::Brush | Tool::Eraser) && primary_ok {
+            // 喂点之前的引擎已发出位置（墨线锚点，保证与纹理内容无缝衔接）
+            let emitted_before = self
+                .session
+                .as_ref()
+                .and_then(|(_, s)| s.last_point())
+                .map(|bp| egui::pos2(bp.x, bp.y));
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(p) = hover {
                     self.stroke_begin(p);
@@ -997,14 +1003,9 @@ impl App {
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
                 self.stroke_end();
             }
-            // 即时墨线：引擎已发出的最后一点 → 当前笔尖（精确覆盖平滑缺口，视觉零滞后）
+            // 即时墨线：喂点前的引擎位置 → 当前笔尖（与画布纹理无缝衔接）
             if self.drawing {
-                let emitted = self
-                    .session
-                    .as_ref()
-                    .and_then(|(_, s)| s.last_point())
-                    .map(|bp| egui::pos2(bp.x, bp.y));
-                let prev = emitted.or(self.ink_last);
+                let prev = emitted_before.or(self.ink_last);
                 if let (Some(prev), Some(p)) = (prev, hover) {
                     if prev != p {
                         let a = self.view.doc_to_screen(prev);
@@ -1015,7 +1016,7 @@ impl App {
                             bp.color.r,
                             bp.color.g,
                             bp.color.b,
-                            200,
+                            255,
                         );
                         ui.painter()
                             .line_segment([a, b], egui::Stroke::new(w, col));
