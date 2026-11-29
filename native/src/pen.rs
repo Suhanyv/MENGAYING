@@ -40,6 +40,9 @@ static PEN: Mutex<PenState> = Mutex::new(PenState {
 });
 /// 已安装标记（0=未安装 1=已尝试）
 static INSTALLED: AtomicUsize = AtomicUsize::new(0);
+/// 诊断计数：收到的指针消息数 / 识别为笔的消息数
+static PTR_MSGS: AtomicUsize = AtomicUsize::new(0);
+static PEN_MSGS: AtomicUsize = AtomicUsize::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -76,10 +79,12 @@ unsafe extern "system" fn pen_subclass(
 ) -> LRESULT {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
+            PTR_MSGS.fetch_add(1, Ordering::Relaxed);
             let pid = w as u32;
             if (1..0xFFFF).contains(&pid) {
                 let mut t: windows_sys::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE = 0;
                 if GetPointerType(pid, &mut t) != 0 && t == PT_PEN {
+                    PEN_MSGS.fetch_add(1, Ordering::Relaxed);
                     let mut info: POINTER_PEN_INFO = std::mem::zeroed();
                     if GetPointerPenInfo(pid, &mut info) != 0 {
                         if let Ok(mut st) = PEN.lock() {
@@ -152,8 +157,25 @@ pub fn install() {
         let ok = set_sub(hwnd, proc_ptr, 1, 0);
         if ok == 0 {
             INSTALLED.store(0, Ordering::Relaxed);
+        } else {
+            // 主动注册指针输入目标（覆盖触控笔/触控板，确保 WM_POINTER 送达）
+            // RegisterPointerInputTarget(hwnd, pointerType) -> BOOL
+            type R = unsafe extern "system" fn(HWND, u32) -> i32;
+            let reg: R = std::mem::transmute(dll_addr("user32.dll", b"RegisterPointerInputTarget"));
+            if reg as usize != 0 {
+                let _ = reg(hwnd, 0x0001); // PT_POINTER = 1（所有指针类型）
+            }
         }
     }
+}
+
+/// 诊断统计：(指针消息数, 笔消息数, 子类化是否已安装)
+pub fn stats() -> (usize, usize, bool) {
+    (
+        PTR_MSGS.load(Ordering::Relaxed),
+        PEN_MSGS.load(Ordering::Relaxed),
+        INSTALLED.load(Ordering::Relaxed) != 0,
+    )
 }
 
 /// 读取当前笔状态：pen_active = 最近 3 秒内有笔事件

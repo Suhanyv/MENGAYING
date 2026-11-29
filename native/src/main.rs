@@ -1462,6 +1462,9 @@ impl eframe::App for App {
                     self.status
                 ));
                 let (pen_active, s) = pen::sample();
+                let (pmsg, pmsg2, installed) = pen::stats();
+                ui.separator();
+                ui.label(format!("指针 {pmsg} · 笔 {pmsg2} · {}", if installed { "已挂载" } else { "未挂载" }));
                 if pen_active {
                     ui.separator();
                     ui.label(format!(
