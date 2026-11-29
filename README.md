@@ -2,6 +2,13 @@
 
 一款轻量绘画软件。原生 Windows 应用（Rust + egui），自研位图引擎，启动快、大画布下笔画依然丝滑。
 
+## 下载
+
+**[⬇ 下载最新版本（安装包 / 便携版）](https://github.com/Suhanyv/MENGAYING/releases/latest)**
+
+- `MENGAYING_Native_Setup_vX.X.X.exe` —— 安装向导（可选安装位置，自动创建桌面快捷方式）
+- `MENGAYING_Native_Portable_vX.X.X.zip` —— 便携版，解压即用
+
 ## 特性
 
 - **原生程序**：不含 WebView/浏览器壳，单文件 exe 约 5.7 MB
