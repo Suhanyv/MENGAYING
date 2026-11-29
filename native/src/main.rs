@@ -141,6 +141,7 @@ struct App {
     session: Option<(usize, StrokeSession)>,
     stroke_snapshot: Option<Raster>,
     stroke_pts: Vec<BrushPoint>,
+    stroke_bbox: Option<[i32; 4]>,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -441,6 +442,7 @@ impl App {
             session: None,
             stroke_snapshot: None,
             stroke_pts: Vec::new(),
+            stroke_bbox: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -607,6 +609,7 @@ impl App {
             session: None,
             stroke_snapshot: None,
             stroke_pts: Vec::new(),
+            stroke_bbox: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -766,9 +769,26 @@ impl App {
             tilt_x: tx,
             tilt_y: ty,
         }];
+        self.stroke_bbox = None;
+        self.grow_bbox(doc_pt.x, doc_pt.y);
         self.drawing = true;
         self.ink_last = Some(doc_pt);
         self.redraw_stroke();
+    }
+
+    /// 笔迹脏矩形（含倾斜椭圆最大半径余量）
+    fn grow_bbox(&mut self, x: f32, y: f32) {
+        let m = (self.brush_size * 2.6).max(8.0) + 4.0;
+        let b = [x - m, y - m, x + m, y + m];
+        match &mut self.stroke_bbox {
+            Some(cur) => {
+                cur[0] = cur[0].min(b[0] as i32);
+                cur[1] = cur[1].min(b[1] as i32);
+                cur[2] = cur[2].max(b[2] as i32);
+                cur[3] = cur[3].max(b[3] as i32);
+            }
+            None => self.stroke_bbox = Some([b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]),
+        }
     }
 
     /// 仅追加点（批量喂点时最后统一重画）
@@ -781,23 +801,63 @@ impl App {
             tilt_x: tx,
             tilt_y: ty,
         });
+        self.grow_bbox(doc_pt.x, doc_pt.y);
     }
 
-    /// 整笔重画：快照回滚 → 全部点重新走平滑引擎 → 曲线终点即笔尖
+    /// 整笔重画（脏矩形管线）：只回滚脏区域 → 全部点重新走平滑引擎 → 局部上传
     fn redraw_stroke(&mut self) {
-        let Some(snap) = &self.stroke_snapshot else { return };
+        let Some(bbox) = self.stroke_bbox else { return };
         if self.stroke_pts.is_empty() {
             return;
         }
         let idx = self.active_layer;
-        let mut raster = snap.clone();
+        let (dw, dh) = (self.eng.doc.w as i32, self.eng.doc.h as i32);
+        let bx0 = bbox[0].max(0) as usize;
+        let by0 = bbox[1].max(0) as usize;
+        let bx1 = (bbox[2].min(dw - 1)) as usize;
+        let by1 = (bbox[3].min(dh - 1)) as usize;
         let params = self.brush_params();
         let img = self.eng.brush_image.clone();
-        let mut sess = StrokeSession::begin(params, self.stroke_pts[0], img);
-        sess.append(&mut raster, None, &self.stroke_pts[1..]);
-        sess.finish(&mut raster, None);
-        self.eng.doc.layers[idx].raster = raster;
+        let first = self.stroke_pts[0];
+        let rest = &self.stroke_pts[1..];
+        {
+            let snap = self.stroke_snapshot.as_ref().unwrap();
+            let raster = &mut self.eng.doc.layers[idx].raster;
+            let stride = raster.w as usize;
+            // 只回滚脏区域
+            for y in by0..=by1 {
+                let base = y * stride;
+                raster.px[base + bx0..base + bx1 + 1]
+                    .copy_from_slice(&snap.px[base + bx0..base + bx1 + 1]);
+            }
+            // 整笔重画（平滑曲线直达最新采样点）
+            let mut sess = StrokeSession::begin(params, first, img);
+            sess.append(raster, None, rest);
+            sess.finish(raster, None);
+        }
         self.refresh_split(idx);
+        // 局部纹理上传（仅脏矩形）
+        let rw = bx1 - bx0 + 1;
+        let rh = by1 - by0 + 1;
+        let out = &self.eng.out_rgba;
+        let ow = out.w as usize;
+        let mut pixels: Vec<egui::Color32> = Vec::with_capacity(rw * rh);
+        for y in by0..=by1 {
+            let base = y * ow;
+            for x in bx0..=bx1 {
+                let i = (base + x) * 4;
+                pixels.push(egui::Color32::from_rgba_unmultiplied(
+                    out.px[i],
+                    out.px[i + 1],
+                    out.px[i + 2],
+                    out.px[i + 3],
+                ));
+            }
+        }
+        if let Some(t) = &mut self.tex {
+            let img = egui::ColorImage { size: [rw, rh], pixels };
+            t.set_partial([bx0, by0], img, egui::TextureOptions::LINEAR);
+        }
     }
 
     fn stroke_end(&mut self) {
@@ -807,6 +867,7 @@ impl App {
         }
         self.stroke_snapshot = None;
         self.stroke_pts.clear();
+        self.stroke_bbox = None;
         self.drawing = false;
         self.ink_last = None;
         self.last_change = std::time::Instant::now();
@@ -1012,9 +1073,7 @@ impl App {
                 }
                 // 整笔重画（平滑曲线直达最新采样点）
                 self.redraw_stroke();
-                // 同帧即时上传 + 覆盖绘制（笔尖零延迟）
-                self.upload_tex(ui.ctx());
-                self.last_upload = std::time::Instant::now();
+                // 同帧覆盖绘制（纹理已局部更新，无需全图上传）
                 if let Some(t) = &self.tex {
                     let checker = self.checker_tex.as_ref().map(|c| c.id());
                     let (dw, dh) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
