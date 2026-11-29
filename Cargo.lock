@@ -3229,6 +3229,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mengaying-setup"
+version = "0.4.0"
+dependencies = [
+ "eframe",
+ "rfd 0.15.4",
+]
+
+[[package]]
 name = "metal"
 version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
