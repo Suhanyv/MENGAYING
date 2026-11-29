@@ -1459,6 +1459,12 @@ impl App {
             if i.key_pressed(Key::B) && !i.modifiers.ctrl {
                 self.tool = Tool::Brush;
             }
+            if i.key_pressed(Key::OpenBracket) {
+                self.brush_size = (self.brush_size - 1.0).max(1.0);
+            }
+            if i.key_pressed(Key::CloseBracket) {
+                self.brush_size = (self.brush_size + 1.0).min(400.0);
+            }
             if i.key_pressed(Key::E) && !i.modifiers.ctrl {
                 self.tool = Tool::Eraser;
             }
@@ -1707,7 +1713,7 @@ impl App {
         egui::CollapsingHeader::new(egui::RichText::new("🖌 画笔").strong())
             .default_open(true)
             .show(ui, |ui| {
-        ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=400.0).text("大小"));
+        ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=400.0).step_by(1.0).text("大小"));
         ui.add(egui::Slider::new(&mut self.brush_hardness, 0.0..=1.0).text("硬度"));
         ui.add(egui::Slider::new(&mut self.brush_opacity, 0.0..=1.0).text("不透明度"));
         egui::ComboBox::from_label("笔尖")
