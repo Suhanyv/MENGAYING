@@ -154,10 +154,36 @@ struct App {
     status: String,
     fitted: bool,
     last_upload: std::time::Instant,
+    // 自动保存
+    data_dir: std::path::PathBuf,
+    last_change: std::time::Instant,
+    last_auto: std::time::Instant,
+    restore_checked: bool,
+    // 帮助窗口
+    show_help: bool,
 }
 
 fn next_id(doc: &Document) -> u32 {
     doc.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1
+}
+
+/// 数据目录：优先 F:\MENGAYINGData，无 F 盘回退 %LOCALAPPDATA%\MENGAYING
+fn data_dir() -> std::path::PathBuf {
+    let f = std::path::PathBuf::from("F:\\MENGAYINGData");
+    if f.exists() {
+        return f;
+    }
+    if std::path::Path::new("F:\\").exists() {
+        if std::fs::create_dir_all(&f).is_ok() {
+            return f;
+        }
+    }
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let d = local.join("MENGAYING");
+    let _ = std::fs::create_dir_all(&d);
+    d
 }
 
 impl App {
@@ -237,6 +263,11 @@ impl App {
             status: "就绪".to_owned(),
             fitted: false,
             last_upload: std::time::Instant::now(),
+            data_dir: data_dir(),
+            last_change: std::time::Instant::now(),
+            last_auto: std::time::Instant::now(),
+            restore_checked: false,
+            show_help: false,
         }
     }
 
@@ -279,6 +310,7 @@ impl App {
     // ---------- 文档操作 ----------
 
     fn new_doc(&mut self) {
+        let dd = self.data_dir.clone();
         let eng = Engine::new(1920, 1080, Rgba::WHITE);
         *self = App {
             eng,
@@ -331,6 +363,11 @@ impl App {
             status: "新建文档".to_owned(),
             fitted: false,
             last_upload: std::time::Instant::now(),
+            data_dir: dd,
+            last_change: std::time::Instant::now(),
+            last_auto: std::time::Instant::now(),
+            restore_checked: true,
+            show_help: false,
         };
     }
 
@@ -398,6 +435,7 @@ impl App {
                     self.path = Some(p2);
                     self.dirty = false;
                     self.status = "已保存".to_owned();
+                    let _ = std::fs::remove_file(self.data_dir.join("autosave.mya"));
                 }
                 Err(e) => self.status = format!("保存失败: {e}"),
             }
@@ -486,6 +524,7 @@ impl App {
             self.refresh_composite();
         }
         self.drawing = false;
+        self.last_change = std::time::Instant::now();
     }
 
     /// 单图层操作（带历史提交）
@@ -957,6 +996,9 @@ impl App {
             }
             if !i.modifiers.ctrl && i.key_pressed(Key::Minus) {
                 self.view.scale = (self.view.scale * 0.8).max(0.02);
+            }
+            if i.key_pressed(Key::F1) {
+                self.show_help = true;
             }
             if i.key_pressed(Key::Delete) {
                 // 清除选区内容
@@ -1436,6 +1478,40 @@ impl eframe::App for App {
 
         self.dialogs(ctx);
 
+        // 启动时检查自动保存
+        if !self.restore_checked {
+            self.restore_checked = true;
+            let autosave = self.data_dir.join("autosave.mya");
+            if autosave.exists() {
+                if let Ok(bytes) = std::fs::read(&autosave) {
+                    if let Some(doc) = Document::from_bytes(&bytes) {
+                        let yes = rfd::MessageDialog::new()
+                            .set_title("MENGAYING")
+                            .set_description("检测到自动保存的工程，是否恢复？")
+                            .set_buttons(rfd::MessageButtons::YesNo)
+                            .show()
+                            == rfd::MessageDialogResult::Yes;
+                        if yes {
+                            self.load_into(doc);
+                            self.status = "已恢复自动保存".to_owned();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 自动保存：有改动且不在作画时，每 90 秒保存一次
+        let now = std::time::Instant::now();
+        if self.dirty
+            && !self.drawing
+            && now.duration_since(self.last_auto) > std::time::Duration::from_secs(90)
+        {
+            self.last_auto = now;
+            let bytes = self.eng.doc.to_bytes();
+            let _ = std::fs::write(self.data_dir.join("autosave.mya"), bytes);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(20));
+
         if self.drawing {
             ctx.request_repaint();
         }
@@ -1624,8 +1700,51 @@ impl App {
                 self.text_pos = None;
             }
         }
+
+        if self.show_help {
+            let mut open = true;
+            egui::Window::new("快捷键")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    egui::Grid::new("help_grid").striped(true).show(ui, |ui| {
+                        for (k, v) in SHORTCUT_LIST {
+                            ui.label(*k);
+                            ui.label(*v);
+                            ui.end_row();
+                        }
+                    });
+                });
+            if !open {
+                self.show_help = false;
+            }
+        }
     }
 }
+
+const SHORTCUT_LIST: &[(&str, &str)] = &[
+    ("画笔", "B"),
+    ("橡皮", "E"),
+    ("移动", "V"),
+    ("油漆桶", "G"),
+    ("渐变", "Q"),
+    ("形状", "U"),
+    ("文字", "T"),
+    ("吸管", "I"),
+    ("抓手", "H"),
+    ("缩放", "Z"),
+    ("矩形选区", "M"),
+    ("撤销", "Ctrl+Z"),
+    ("重做", "Ctrl+Y"),
+    ("适应窗口", "Ctrl+0"),
+    ("实际大小", "Ctrl+1"),
+    ("放大 / 缩小", "+ / -"),
+    ("清除选区内容", "Delete"),
+    ("取消选区", "Esc"),
+    ("平移画布", "中键/右键拖动 或 空格+拖动"),
+    ("缩放画布", "滚轮"),
+];
 
 fn main() -> eframe::Result {
     // 崩溃诊断：panic 位置写入日志
