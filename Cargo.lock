@@ -3220,6 +3220,7 @@ dependencies = [
 name = "mengaying-native"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "eframe",
  "mengaying-engine",
  "rfd 0.15.4",

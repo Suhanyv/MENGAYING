@@ -6,13 +6,14 @@
 use std::path::PathBuf;
 
 mod pen;
+mod text;
 
 use eframe::egui;
 use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
 use mengaying_engine::document::Document;
 use mengaying_engine::filters;
 use mengaying_engine::history::History;
-use mengaying_engine::layer::Layer;
+use mengaying_engine::layer::{Layer, TextMeta};
 use mengaying_engine::mask::Mask;
 use mengaying_engine::raster::Raster;
 use mengaying_engine::selection::{self, SelMode};
@@ -33,6 +34,7 @@ enum Tool {
     RectSel,
     Eyedropper,
     Shape,
+    Text,
 }
 
 impl Tool {
@@ -48,6 +50,7 @@ impl Tool {
             Tool::RectSel => "矩形选区",
             Tool::Eyedropper => "吸管",
             Tool::Shape => "形状",
+            Tool::Text => "文字",
         }
     }
 }
@@ -141,9 +144,16 @@ struct App {
     show_feather: bool,
     feather_r: f32,
     request_fit: bool,
+    // 文字
+    text_renderer: Option<text::TextRenderer>,
+    show_text: bool,
+    text_input: String,
+    text_size: f32,
+    text_pos: Option<egui::Pos2>,
     // 抓手/空格
     status: String,
     fitted: bool,
+    last_upload: std::time::Instant,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -219,8 +229,14 @@ impl App {
             show_feather: false,
             feather_r: 3.0,
             request_fit: false,
+            text_renderer: text::TextRenderer::system(),
+            show_text: false,
+            text_input: String::new(),
+            text_size: 48.0,
+            text_pos: None,
             status: "就绪".to_owned(),
             fitted: false,
+            last_upload: std::time::Instant::now(),
         }
     }
 
@@ -248,7 +264,15 @@ impl App {
     fn upload_tex(&mut self, ctx: &egui::Context) {
         let r = &self.eng.out_rgba;
         let img = egui::ColorImage::from_rgba_unmultiplied([r.w as usize, r.h as usize], &r.px);
-        self.tex = Some(ctx.load_texture("canvas", img, egui::TextureOptions::LINEAR));
+        // 复用已有纹理（原地更新，避免每帧新建 GPU 纹理导致卡顿）
+        match &mut self.tex {
+            Some(t) => {
+                t.set(img, egui::TextureOptions::LINEAR);
+            }
+            None => {
+                self.tex = Some(ctx.load_texture("canvas", img, egui::TextureOptions::LINEAR));
+            }
+        }
         self.tex_dirty = false;
     }
 
@@ -299,8 +323,14 @@ impl App {
             show_feather: false,
             feather_r: 3.0,
             request_fit: false,
+            text_renderer: text::TextRenderer::system(),
+            show_text: false,
+            text_input: String::new(),
+            text_size: 48.0,
+            text_pos: None,
             status: "新建文档".to_owned(),
             fitted: false,
+            last_upload: std::time::Instant::now(),
         };
     }
 
@@ -483,6 +513,64 @@ impl App {
         Some(r.get(x as u32, y as u32))
     }
 
+    /// 在点击位置创建文字图层
+    fn add_text_layer(&mut self) {
+        let Some(pos) = self.text_pos else { return };
+        let text = self.text_input.clone();
+        if text.trim().is_empty() {
+            self.status = "文字为空".to_owned();
+            return;
+        }
+        let Some((r, origin)) = self
+            .text_renderer
+            .as_ref()
+            .and_then(|tr| tr.rasterize(&text, self.text_size, self.fg))
+        else {
+            self.status = "字体加载失败".to_owned();
+            return;
+        };
+        let (docw, doch) = (self.eng.doc.w, self.eng.doc.h);
+        let mut layer_raster = Raster::new(docw, doch);
+        let base_x = pos.x + origin.0;
+        let base_y = pos.y + origin.1;
+        for py in 0..r.h {
+            for px in 0..r.w {
+                let c = r.get(px, py);
+                if c.a == 0 {
+                    continue;
+                }
+                let tx = (base_x + px as f32).round() as i64;
+                let ty = (base_y + py as f32).round() as i64;
+                if tx >= 0 && ty >= 0 && (tx as u32) < docw && (ty as u32) < doch {
+                    mengaying_engine::fill::paint_pixel(&mut layer_raster, tx as u32, ty as u32, c);
+                }
+            }
+        }
+        self.eng.history.begin(&self.eng.doc);
+        let id = next_id(&self.eng.doc);
+        let name: String = text.chars().take(12).collect();
+        let meta = TextMeta {
+            text: text.clone(),
+            font_family: "Microsoft YaHei".to_owned(),
+            font_size: self.text_size,
+            color: self.fg,
+            x: pos.x,
+            y: pos.y,
+        };
+        self.eng.doc.layers.push(Layer::new_text(
+            id,
+            if name.is_empty() { "文字".to_owned() } else { name },
+            layer_raster,
+            meta,
+        ));
+        self.active_layer = self.eng.doc.layers.len() - 1;
+        if self.eng.history.commit("文字".to_owned(), &self.eng.doc) {
+            self.dirty = true;
+        }
+        self.refresh_composite();
+        self.status = "已添加文字图层".to_owned();
+    }
+
     // ---------- 画布 ----------
 
     fn canvas_ui(&mut self, ui: &mut egui::Ui) {
@@ -531,9 +619,17 @@ impl App {
             }
         }
 
-        // 绘制文档
+        // 绘制文档（笔画期间节流到 ~30fps 上传，非笔画立即上传）
         if self.tex_dirty || self.tex.is_none() {
-            self.upload_tex(ui.ctx());
+            let min_interval = if self.drawing {
+                std::time::Duration::from_millis(33)
+            } else {
+                std::time::Duration::ZERO
+            };
+            if self.last_upload.elapsed() >= min_interval {
+                self.upload_tex(ui.ctx());
+                self.last_upload = std::time::Instant::now();
+            }
         }
         if let Some(tex) = &self.tex {
             let top_left = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
@@ -771,6 +867,22 @@ impl App {
             }
         }
 
+        // 文字工具：点击定位，弹出输入框
+        if self.tool == Tool::Text && primary_ok {
+            if resp.clicked_by(egui::PointerButton::Primary) {
+                if let Some(p) = hover {
+                    self.text_pos = Some(p);
+                    self.show_text = true;
+                }
+            }
+            if let Some(p) = hover {
+                let c = self.view.doc_to_screen(p);
+                let s = egui::Stroke::new(1.0, egui::Color32::WHITE);
+                ui.painter().line_segment([c + egui::vec2(-7.0, 0.0), c + egui::vec2(7.0, 0.0)], s);
+                ui.painter().line_segment([c + egui::vec2(0.0, -7.0), c + egui::vec2(0.0, 7.0)], s);
+            }
+        }
+
         // 请求适应窗口（Ctrl+0 菜单触发）
         if self.request_fit {
             self.view = View::fit(doc_w, doc_h, rect);
@@ -804,6 +916,9 @@ impl App {
             }
             if i.key_pressed(Key::I) && !i.modifiers.ctrl {
                 self.tool = Tool::Eyedropper;
+            }
+            if i.key_pressed(Key::T) && !i.modifiers.ctrl {
+                self.tool = Tool::Text;
             }
             if i.key_pressed(Key::H) && !i.modifiers.ctrl {
                 self.tool = Tool::Hand;
@@ -871,6 +986,7 @@ impl App {
             (Tool::Bucket, "🪣"),
             (Tool::Gradient, "🌗"),
             (Tool::Shape, "◈"),
+            (Tool::Text, "🅃"),
             (Tool::Eyedropper, "💧"),
             (Tool::Hand, "✋"),
             (Tool::Zoom, "🔍"),
@@ -939,6 +1055,26 @@ impl App {
             });
         ui.checkbox(&mut self.pressure_size, "压力 → 大小");
         ui.checkbox(&mut self.pressure_opacity, "压力 → 不透明度");
+        if ui.button("导入笔触图片…").clicked() {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg"])
+                .pick_file()
+            {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if let Some((w, h, rgba)) = mengaying_engine::codec::decode_image(&bytes) {
+                        if w <= 1024 && h <= 1024 {
+                            self.eng.brush_image = Some((w, h, rgba));
+                            self.tip = 4;
+                            self.status = "自定义笔触已导入（前景色着色，沿笔画旋转）".to_owned();
+                        } else {
+                            self.status = "笔触图片过大（≤1024px）".to_owned();
+                        }
+                    } else {
+                        self.status = "图片解码失败".to_owned();
+                    }
+                }
+            }
+        }
         if self.tool == Tool::Shape {
             ui.separator();
             ui.label("形状");
@@ -1451,6 +1587,41 @@ impl App {
                 });
             if !open || close {
                 self.show_feather = false;
+            }
+        }
+
+        if self.show_text {
+            let mut open = true;
+            let mut ok = false;
+            let mut cancel = false;
+            egui::Window::new("文字")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.text_input)
+                            .desired_rows(3)
+                            .desired_width(260.0)
+                            .hint_text("输入文字…"),
+                    );
+                    ui.add(egui::Slider::new(&mut self.text_size, 8.0..=300.0).text("字号"));
+                    ui.horizontal(|ui| {
+                        if ui.button("确定").clicked() {
+                            ok = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if !open || cancel {
+                self.show_text = false;
+                self.text_pos = None;
+            } else if ok {
+                self.add_text_layer();
+                self.show_text = false;
+                self.text_pos = None;
             }
         }
     }

@@ -11,6 +11,7 @@ path = "src/main.rs"
 mengaying-engine = { path = "../engine" }
 eframe = "0.31"
 rfd = "0.15"
+ab_glyph = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
