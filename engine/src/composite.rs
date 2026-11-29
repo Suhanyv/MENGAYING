@@ -218,3 +218,51 @@ pub fn over_layer_region(
         y1,
     );
 }
+
+/// 降采样合成：dst 为缩小网格，按整数倍采样 src（最近邻），用于笔画期间低分辨率预览
+pub fn over_raster_sampled(
+    dst: &mut Raster,
+    src: &Raster,
+    mode: BlendMode,
+    opacity: f32,
+    mask: Option<&crate::mask::Mask>,
+    rx: u32,
+    ry: u32,
+) {
+    let alpha_scale = opacity.clamp(0.0, 1.0);
+    let rx = rx.max(1);
+    let ry = ry.max(1);
+    let w = dst.w;
+    let h = dst.h;
+    for y in 0..h {
+        let sy = (y * ry).min(src.h.saturating_sub(1));
+        for x in 0..w {
+            let sx = (x * rx).min(src.w.saturating_sub(1));
+            let s = src.get(sx, sy);
+            let mut sa = s.a as f32 / 255.0 * alpha_scale;
+            if let Some(m) = mask {
+                sa *= m.value(sx, sy) as f32 / 255.0;
+            }
+            if sa <= 0.0 {
+                continue;
+            }
+            let b = dst.get(x, y);
+            let ba = b.a as f32 / 255.0;
+            let ao = sa + ba * (1.0 - sa);
+            if ao <= 0.0 {
+                dst.set(x, y, Rgba::TRANSPARENT);
+                continue;
+            }
+            let (cbr, cbg, cbb) = (b.r as f32 / 255.0, b.g as f32 / 255.0, b.b as f32 / 255.0);
+            let (csr, csg, csb) = (s.r as f32 / 255.0, s.g as f32 / 255.0, s.b as f32 / 255.0);
+            let br = blend(mode, cbr, csr);
+            let bg = blend(mode, cbg, csg);
+            let bb = blend(mode, cbb, csb);
+            let or = (sa * (1.0 - ba) * csr + ba * (1.0 - sa) * cbr + sa * ba * br) / ao;
+            let og = (sa * (1.0 - ba) * csg + ba * (1.0 - sa) * cbg + sa * ba * bg) / ao;
+            let ob = (sa * (1.0 - ba) * csb + ba * (1.0 - sa) * cbb + sa * ba * bb) / ao;
+            let c = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst.set(x, y, Rgba::new(c(or), c(og), c(ob), c(ao)));
+        }
+    }
+}

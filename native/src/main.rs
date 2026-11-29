@@ -142,6 +142,13 @@ struct App {
     session: Option<(usize, StrokeSession)>,
     stroke_delta: Option<[i32; 4]>,
     last_stroke_pt: Option<egui::Pos2>,
+    // 笔画低分辨率合成缓存
+    stroke_base: Option<Raster>,
+    stroke_above: Option<Raster>,
+    stroke_out: Option<Raster>,
+    stroke_rx: u32,
+    stroke_ry: u32,
+    stroke_idx: usize,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -473,6 +480,12 @@ impl App {
             session: None,
             stroke_delta: None,
             last_stroke_pt: None,
+            stroke_base: None,
+            stroke_above: None,
+            stroke_out: None,
+            stroke_rx: 1,
+            stroke_ry: 1,
+            stroke_idx: usize::MAX,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -661,6 +674,12 @@ impl App {
             session: None,
             stroke_delta: None,
             last_stroke_pt: None,
+            stroke_base: None,
+            stroke_above: None,
+            stroke_out: None,
+            stroke_rx: 1,
+            stroke_ry: 1,
+            stroke_idx: usize::MAX,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -898,71 +917,106 @@ impl App {
     }
 
     /// 笔画期间：只合成脏区域（base/above 用拆分缓存，活动层区域叠加）+ 局部上传
-    fn refresh_split_region(&mut self, idx: usize, bbox: [i32; 4]) {
+    fn refresh_split_region(&mut self, idx: usize, _bbox: [i32; 4]) {
         let t0 = std::time::Instant::now();
-        let (dw, dh) = (self.eng.doc.w as i32, self.eng.doc.h as i32);
-        let x0 = bbox[0].max(0) as u32;
-        let y0 = bbox[1].max(0) as u32;
-        let x1 = (bbox[2].min(dw - 1).max(0)) as u32 + 1;
-        let y1 = (bbox[3].min(dh - 1).max(0)) as u32 + 1;
-        if x1 <= x0 || y1 <= y0 {
-            return;
+        // 大文档笔画期间用半分辨率合成（4 倍降数据量），收笔后恢复全分辨率
+        let (w, h) = (self.eng.doc.w, self.eng.doc.h);
+        let (rx, ry) = if (w as u64 * h as u64) > 3_000_000 {
+            (2u32, 2u32)
+        } else {
+            (1u32, 1u32)
+        };
+        let (sw, sh) = ((w / rx).max(1), (h / ry).max(1));
+        let need = self
+            .stroke_base
+            .as_ref()
+            .map(|b| {
+                b.w != sw
+                    || b.h != sh
+                    || self.stroke_rx != rx
+                    || self.stroke_ry != ry
+                    || self.stroke_idx != idx
+            })
+            .unwrap_or(true);
+        if need {
+            let mut base = Raster::new(sw, sh);
+            self.eng
+                .doc
+                .composite_range_scaled_into(0, idx, &mut base, rx, ry);
+            let mut above = Raster::new(sw, sh);
+            self.eng.doc.composite_range_scaled_into(
+                idx + 1,
+                self.eng.doc.layers.len(),
+                &mut above,
+                rx,
+                ry,
+            );
+            self.stroke_base = Some(base);
+            self.stroke_above = Some(above);
+            self.stroke_out = Some(Raster::new(sw, sh));
+            self.stroke_rx = rx;
+            self.stroke_ry = ry;
+            self.stroke_idx = idx;
         }
-        self.ensure_split_cache(idx);
-        let t1 = std::time::Instant::now();
-        if let Some((_, _, base, above)) = &self.eng.comp_cache {
-            // 区域重建：base → 活动层 → above
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    self.eng.out_rgba.set(x, y, base.get(x, y));
-                }
-            }
+        {
+            let Some(base) = &self.stroke_base else { return };
+            let Some(above) = &self.stroke_above else { return };
+            let Some(out) = &mut self.stroke_out else { return };
+            let base_px = &base.px;
+            let above_px = above.px.clone();
+            let rx = self.stroke_rx;
+            let ry = self.stroke_ry;
+            let w2 = out.w as usize;
+            let h2 = out.h as usize;
+            out.px.copy_from_slice(base_px);
             if let Some(l) = self.eng.doc.layers.get(idx) {
                 if l.visible {
-                    mengaying_engine::composite::over_layer_region(
-                        &mut self.eng.out_rgba,
-                        l,
-                        x0,
-                        y0,
-                        x1,
-                        y1,
+                    mengaying_engine::composite::over_raster_sampled(
+                        out,
+                        &l.raster,
+                        l.blend,
+                        l.opacity,
+                        l.mask.as_ref(),
+                        rx,
+                        ry,
                     );
                 }
             }
-            mengaying_engine::composite::over_raster_region(
-                &mut self.eng.out_rgba,
-                above,
-                mengaying_engine::types::BlendMode::Normal,
-                1.0,
-                None,
-                x0,
-                y0,
-                x1,
-                y1,
-            );
-        }
-        self.region_loop_ms = t1.elapsed().as_secs_f32() * 1000.0;
-        // 局部纹理上传
-        let rw = (x1 - x0) as usize;
-        let rh = (y1 - y0) as usize;
-        let out = &self.eng.out_rgba;
-        let ow = out.w as usize;
-        let mut pixels: Vec<egui::Color32> = Vec::with_capacity(rw * rh);
-        for y in y0..y1 {
-            let base_i = (y as usize) * ow;
-            for x in x0..x1 {
-                let i = (base_i + x as usize) * 4;
+            let above_ref = &above_px;
+            // above 已是同网格尺寸，按 1:1 叠加
+            {
+                let above_raster = Raster {
+                    w: out.w,
+                    h: out.h,
+                    px: above_ref.clone(),
+                };
+                mengaying_engine::composite::over_raster(
+                    out,
+                    &above_raster,
+                    mengaying_engine::types::BlendMode::Normal,
+                    1.0,
+                    None,
+                );
+            }
+            let mut pixels: Vec<egui::Color32> = Vec::with_capacity(w2 * h2);
+            for i in 0..w2 * h2 {
+                let p = i * 4;
                 pixels.push(egui::Color32::from_rgba_unmultiplied(
-                    out.px[i],
-                    out.px[i + 1],
-                    out.px[i + 2],
-                    out.px[i + 3],
+                    out.px[p],
+                    out.px[p + 1],
+                    out.px[p + 2],
+                    out.px[p + 3],
                 ));
             }
-        }
-        if let Some(t) = &mut self.tex {
-            let img = egui::ColorImage { size: [rw, rh], pixels };
-            t.set_partial([x0 as usize, y0 as usize], img, egui::TextureOptions::LINEAR);
+            if let Some(t) = &mut self.tex {
+                t.set(
+                    egui::ColorImage {
+                        size: [w2, h2],
+                        pixels,
+                    },
+                    egui::TextureOptions::LINEAR,
+                );
+            }
         }
         self.last_comp_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }

@@ -148,6 +148,32 @@ impl Document {
         }
     }
 
+    /// 降采样合成进缩小缓冲（out 为缩小网格，按整数倍最近邻采样；笔画低分辨率预览用）
+    pub fn composite_range_scaled_into(
+        &self,
+        from: usize,
+        to: usize,
+        out: &mut Raster,
+        rx: u32,
+        ry: u32,
+    ) {
+        out.px.fill(0);
+        let to = to.min(self.layers.len());
+        for l in &self.layers[from.min(self.layers.len())..to] {
+            if l.visible {
+                composite::over_raster_sampled(
+                    out,
+                    &l.raster,
+                    l.blend,
+                    l.opacity,
+                    l.mask.as_ref(),
+                    rx,
+                    ry,
+                );
+            }
+        }
+    }
+
     // ---------- 文本 ----------
 
     pub fn update_text_layer(
