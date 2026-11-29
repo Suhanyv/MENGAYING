@@ -1956,6 +1956,16 @@ impl eframe::App for App {
                     if self.dirty { "● " } else { "" },
                     self.status
                 ));
+                // 旋转按钮（笔可直接点击）
+                if ui.button("⟲ 左转15°").clicked() {
+                    self.view.rot -= std::f32::consts::PI / 12.0;
+                }
+                if ui.button("⟳ 右转15°").clicked() {
+                    self.view.rot += std::f32::consts::PI / 12.0;
+                }
+                if ui.button("回正").clicked() {
+                    self.view.rot = 0.0;
+                }
                 let (pen_active, s) = pen::sample();
                 let (pmsg, pmsg2, installed) = pen::stats();
                 let (wt_open, wt_pkts) = wintab::stats();
