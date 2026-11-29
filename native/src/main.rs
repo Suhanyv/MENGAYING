@@ -141,6 +141,7 @@ struct App {
     drawing: bool,
     session: Option<(usize, StrokeSession)>,
     stroke_delta: Option<[i32; 4]>,
+    last_stroke_pt: Option<egui::Pos2>,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -208,6 +209,10 @@ struct App {
     perf_log_t: std::time::Instant,
     split_rebuild_ms: f32,
     region_loop_ms: f32,
+    // 笔划统计（诊断）
+    stroke_pts_total: usize,
+    strokes_done: usize,
+    last_stroke_pts: usize,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -467,6 +472,7 @@ impl App {
             drawing: false,
             session: None,
             stroke_delta: None,
+            last_stroke_pt: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -522,6 +528,9 @@ impl App {
             perf_log_t: std::time::Instant::now(),
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
+            stroke_pts_total: 0,
+            strokes_done: 0,
+            last_stroke_pts: 0,
         }
     }
 
@@ -651,6 +660,7 @@ impl App {
             drawing: false,
             session: None,
             stroke_delta: None,
+            last_stroke_pt: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -706,6 +716,9 @@ impl App {
             perf_log_t: std::time::Instant::now(),
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
+            stroke_pts_total: 0,
+            strokes_done: 0,
+            last_stroke_pts: 0,
         };
     }
 
@@ -808,6 +821,7 @@ impl App {
 
     fn stroke_begin(&mut self, doc_pt: egui::Pos2) {
         let idx = self.active_layer;
+        self.stroke_pts_total = 1;
         self.eng.history.cancel();
         self.eng.history.begin_layer(&self.eng.doc, idx);
         let (pr, tx, ty) = self.pen_input();
@@ -823,6 +837,7 @@ impl App {
         self.drawing = true;
         self.ink_last = Some(doc_pt);
         self.stroke_delta = None;
+        self.last_stroke_pt = Some(doc_pt);
         self.grow_delta(doc_pt.x, doc_pt.y);
         // 确保拆分缓存（首笔构建一次，跨笔复用）
         self.ensure_split_cache(idx);
@@ -855,21 +870,31 @@ impl App {
 
     /// 仅追加点（批量喂点时最后统一重画）
     fn stroke_append(&mut self, doc_pt: egui::Pos2) {
+        // 坐标夹紧（防止异常事件坐标导致脏区暴涨）
+        let m = self.brush_size * 2.0 + 8.0;
+        let x = doc_pt.x.clamp(-m, self.eng.doc.w as f32 + m);
+        let y = doc_pt.y.clamp(-m, self.eng.doc.h as f32 + m);
         let (pr, tx, ty) = self.pen_input();
         if let Some((idx, sess)) = &mut self.session {
             sess.append(
                 &mut self.eng.doc.layers[*idx].raster,
                 None,
                 &[BrushPoint {
-                    x: doc_pt.x,
-                    y: doc_pt.y,
+                    x,
+                    y,
                     pressure: pr,
                     tilt_x: tx,
                     tilt_y: ty,
                 }],
             );
         }
-        self.grow_delta(doc_pt.x, doc_pt.y);
+        self.grow_delta(x, y);
+        // 平滑路径跨越上一采样点 → 本帧点，脏区需包含上一段（保证不漏合成）
+        if let Some(prev) = self.last_stroke_pt {
+            self.grow_delta(prev.x, prev.y);
+        }
+        self.last_stroke_pt = Some(egui::pos2(x, y));
+        self.stroke_pts_total += 1;
     }
 
     /// 笔画期间：只合成脏区域（base/above 用拆分缓存，活动层区域叠加）+ 局部上传
@@ -943,6 +968,10 @@ impl App {
     }
 
     fn stroke_end(&mut self) {
+        if self.session.is_some() {
+            self.strokes_done += 1;
+            self.last_stroke_pts = self.stroke_pts_total;
+        }
         if let Some((idx, mut sess)) = self.session.take() {
             sess.finish(&mut self.eng.doc.layers[idx].raster, None);
             if self.eng.history.commit("画笔".to_owned(), &self.eng.doc) {
@@ -952,6 +981,7 @@ impl App {
         self.drawing = false;
         self.ink_last = None;
         self.stroke_delta = None;
+        self.last_stroke_pt = None;
         self.last_change = std::time::Instant::now();
         // 最终全量显示（保留拆分缓存供下一笔复用）
         self.eng.refresh_composite();
@@ -1136,7 +1166,12 @@ impl App {
 
         let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
 
-        // 画笔/橡皮：持久会话渐进平滑 + 单段墨线补尾
+        // 兜底：指针已松开但笔画还在进行（pointerup 丢失）→ 强制收笔
+        if self.drawing && !ui.input(|i| i.pointer.any_down()) {
+            self.stroke_end();
+        }
+
+        // 画笔/橡皮（持久会话渐进平滑 + 单段墨线补尾）
         if matches!(self.tool, Tool::Brush | Tool::Eraser) && primary_ok {
             // 喂点前引擎已发出的位置（墨线锚点）
             let emitted_before = self
@@ -1172,11 +1207,11 @@ impl App {
                         }
                     }
                 }
-                // 实时合成（全程包围盒：平滑曲线可能向后延伸，必须整段覆盖）+ 局部上传
+                // 实时合成（只算本帧新增段 + 上一采样点衔接，成本恒定）+ 局部上传
                 if let Some((idx, _)) = &self.session {
                     let idx = *idx;
-                    if let Some(bbox) = self.stroke_delta {
-                        self.refresh_split_region(idx, bbox);
+                    if let Some(delta) = self.stroke_delta.take() {
+                        self.refresh_split_region(idx, delta);
                     }
                 }
                 if let Some(t) = &self.tex {
@@ -2341,14 +2376,16 @@ impl eframe::App for App {
             let _ = std::fs::write(
                 "F:\\temp\\native-perf.log",
                 format!(
-                    "帧 {:.1}ms (峰值 {:.1}) · 合成 {:.1}ms · 区域 {:.1}ms · 重建 {:.1}ms · 上传 {:.1}ms · 作画 {}",
+                    "帧 {:.1}ms (峰值 {:.1}) · 合成 {:.1}ms · 区域 {:.1}ms · 重建 {:.1}ms · 上传 {:.1}ms · 作画 {} · 笔画 {}/末笔{}点",
                     self.last_frame_ms,
                     self.perf_max_ms,
                     self.last_comp_ms,
                     self.region_loop_ms,
                     self.split_rebuild_ms,
                     self.last_upload_ms,
-                    self.drawing
+                    self.drawing,
+                    self.strokes_done,
+                    self.last_stroke_pts
                 ),
             );
             self.perf_max_ms = 0.0;
