@@ -44,7 +44,7 @@ $cx = $r.Left + 50 + (($w - 50 - 280) / 2)
 $cy = $r.Top + 30 + (($h - 30 - 34) / 2)
 Write-Host "CENTER: $cx, $cy"
 
-Capture 'F:\temp\shot-before.png'
+Capture (Join-Path $env:TEMP 'shot-before.png')
 
 [Win32]::SetCursorPos($cx, $cy)
 Start-Sleep -Milliseconds 400
@@ -66,5 +66,5 @@ for ($i = 0; $i -le 120; $i++) {
 [Win32]::mouse_event(0x0004, 0, 0, 0, 0)
 Start-Sleep -Milliseconds 800
 
-Capture 'F:\temp\shot-after.png'
+Capture (Join-Path $env:TEMP 'shot-after.png')
 Write-Host 'DONE'

@@ -2380,6 +2380,13 @@ impl App {
                     self.install_self();
                     ui.close_menu();
                 }
+                if ui.button("赞助支持（爱发电）").clicked() {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/c", "start", "", "https://ifdian.net/a/MENGAYING"])
+                        .status();
+                    self.status = "感谢支持！赞助将用于后续开发与修复".to_owned();
+                    ui.close_menu();
+                }
             });
         });
     }

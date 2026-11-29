@@ -181,6 +181,14 @@ impl eframe::App for Installer {
                         ui.label("卸载：运行安装目录中的「卸载 MENGAYING.cmd」");
                         ui.add_space(10.0);
                         ui.checkbox(&mut self.launch_after, "立即启动 MENGAYING");
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.label("如果你喜欢这个软件，欢迎赞助支持（将用于后续开发与修复）：");
+                        ui.hyperlink_to(
+                            "https://ifdian.net/a/MENGAYING",
+                            "https://ifdian.net/a/MENGAYING",
+                        );
                     }
                 }
             }

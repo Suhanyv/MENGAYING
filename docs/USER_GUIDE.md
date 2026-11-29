@@ -2,7 +2,7 @@
 
 ## 启动
 
-构建完成后，程序位于 `F:\MEngAYiNg\src-tauri\target\release\mengaying.exe`（便携版，直接双击运行）。
+构建完成后，程序位于 `src-tauri\target\release\mengaying.exe`（便携版，直接双击运行）。
 
 ## 界面布局
 
@@ -72,7 +72,7 @@
 
 ## 自动保存
 
-编辑后每 2 分钟自动保存工程到 `F:\MENGAYINGData\autosave.mya`；下次启动若发现未保存的工作会询问是否恢复。保存工程后自动清除。
+编辑后每 2 分钟自动保存工程到 `F:\MENGAYINGData\autosave.mya`（无 F 盘时 %LOCALAPPDATA%）；下次启动若发现未保存的工作会询问是否恢复。保存工程后自动清除。
 
 ## AI 扩展
 
@@ -81,7 +81,7 @@
 2. 输入提示词，点击「发送当前图像」
 3. AI 会收到当前画布并返回结果文字
 
-请求通过桌面壳的 Rust 代理发出（不受浏览器 CORS 限制）。设置保存在 `F:\MENGAYINGData\settings.json`。
+请求通过桌面壳的 Rust 代理发出（不受浏览器 CORS 限制）。设置保存在 `%LOCALAPPDATA%\MENGAYING\settings.json`。
 
 ## 语言切换
 

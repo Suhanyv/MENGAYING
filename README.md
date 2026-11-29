@@ -53,8 +53,18 @@ scripts/    构建与测试脚本
 
 ## 数据位置
 
-文档自动保存：`F:\MENGAYINGData\autosave.mya`（无 F 盘时回退 `%LOCALAPPDATA%\MENGAYING`）
+文档自动保存：`%LOCALAPPDATA%\MENGAYING\autosave.mya`（如存在 F:\MENGAYINGData 则优先使用）
 
 ## 许可
 
 MIT License，详见 [LICENSE](LICENSE)。
+
+---
+
+## 支持这个项目
+
+如果你喜欢 MENGAYING，欢迎赞助支持。赞助的款项将全部用于后续的开发与问题修复。
+
+**赞助链接：** <https://ifdian.net/a/MENGAYING>
+
+感谢每一位支持者 ❤️

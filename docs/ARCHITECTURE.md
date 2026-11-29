@@ -73,7 +73,7 @@ ABI 约定：
 | --- | --- |
 | `read_file_bytes` / `write_file_bytes` | 任意路径文件读写（base64 传输） |
 | `api_request` | 外部 HTTP API 代理（reqwest + rustls，规避 CORS） |
-| `settings_get` / `settings_set` | 设置持久化（`F:\MENGAYINGData\settings.json`） |
+| `settings_get` / `settings_set` | 设置持久化（`%LOCALAPPDATA%\MENGAYING\settings.json`（或 F:\MENGAYINGData）） |
 
 ## 数据格式
 
@@ -89,7 +89,7 @@ ABI 约定：
 ## 目录布局
 
 ```
-F:\MEngAYiNg\
+<仓库根目录>\
 ├─ engine\           Rust 核心引擎（→ WASM）
 ├─ src\              TypeScript 前端
 ├─ src-tauri\        Tauri 2 桌面壳

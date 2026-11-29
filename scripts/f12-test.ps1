@@ -33,10 +33,10 @@ function Capture($path) {
     $g.Dispose(); $bmp.Dispose()
 }
 
-Capture 'F:\temp\f12-before.png'
+Capture (Join-Path $env:TEMP 'f12-before.png')
 [K]::keybd_event(0x7B, 0, 0, 0)  # F12 down
 Start-Sleep -Milliseconds 60
 [K]::keybd_event(0x7B, 0, 2, 0)  # F12 up
 Start-Sleep -Milliseconds 900
-Capture 'F:\temp\f12-after.png'
+Capture (Join-Path $env:TEMP 'f12-after.png')
 Write-Host 'DONE'
