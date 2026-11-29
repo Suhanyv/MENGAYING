@@ -1791,13 +1791,13 @@ impl eframe::App for App {
             self.last_penlog = now;
             let (pm, penm, inst) = pen::stats();
             let (wt_open, wt_pkts) = wintab::stats();
+            let wt_res = wintab::OPEN_RESULT.load(std::sync::atomic::Ordering::Relaxed);
             let (active, s) = pen::sample();
             let _ = std::fs::write(
                 "F:\\temp\\native-pen.log",
                 format!(
-                    "指针 {pm} 笔 {penm} WinTab {} {} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
-                    if wt_open { "开" } else { "无" },
-                    wt_pkts,
+                    "指针 {pm} 笔 {penm} WinTab开 {} 包 {wt_pkts} 结果 {wt_res} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
+                    wt_open,
                     inst,
                     s.pressure,
                     s.in_contact,
