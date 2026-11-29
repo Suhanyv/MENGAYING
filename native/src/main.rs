@@ -680,6 +680,16 @@ impl App {
     }
 
     fn stroke_move(&mut self, doc_pt: egui::Pos2) {
+        self.stroke_append(doc_pt);
+        if let Some((idx, _)) = &self.session {
+            let idx = *idx;
+            // 实时合成（拆分缓存：底层⊕活动层⊕上层）
+            self.refresh_split(idx);
+        }
+    }
+
+    /// 仅追加点（批量喂点时最后统一合成）
+    fn stroke_append(&mut self, doc_pt: egui::Pos2) {
         let (pr, tx, ty) = self.pen_input();
         if let Some((idx, sess)) = &mut self.session {
             sess.append(
@@ -693,10 +703,6 @@ impl App {
                     tilt_y: ty,
                 }],
             );
-            let idx = *idx;
-            drop(sess);
-            // 实时合成（拆分缓存：底层⊕活动层⊕上层）
-            self.refresh_split(idx);
         }
     }
 
@@ -971,6 +977,7 @@ impl App {
                 .as_ref()
                 .and_then(|(_, s)| s.last_point())
                 .map(|bp| egui::pos2(bp.x, bp.y));
+            let mut frame_pts: Vec<egui::Pos2> = Vec::new();
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(p) = hover {
                     self.stroke_begin(p);
@@ -991,12 +998,19 @@ impl App {
                 if raw_moves.is_empty() {
                     if let Some(p) = hover {
                         self.stroke_move(p);
+                        frame_pts.push(p);
                     }
                 } else {
                     for p in raw_moves {
                         if let Some(d) = self.view.screen_to_doc(rect, p) {
-                            self.stroke_move(d);
+                            self.stroke_append(d);
+                            frame_pts.push(d);
                         }
+                    }
+                    // 批量喂点后统一合成一次
+                    if let Some((idx, _)) = &self.session {
+                        let idx = *idx;
+                        self.refresh_split(idx);
                     }
                 }
                 ui.ctx().request_repaint();
@@ -1004,23 +1018,37 @@ impl App {
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
                 self.stroke_end();
             }
-            // 即时墨线：喂点前的引擎位置 → 当前笔尖（与画布纹理无缝衔接）
+            // 即时墨线：沿本帧全部采样点的圆头折线（与画布纹理无缝衔接，快速曲线不显棱角）
             if self.drawing {
-                let prev = emitted_before.or(self.ink_last);
-                if let (Some(prev), Some(p)) = (prev, hover) {
-                    if prev != p {
-                        let a = self.view.doc_to_screen(prev);
-                        let b = self.view.doc_to_screen(p);
-                        let w = (self.brush_size * self.view.scale).max(2.0);
-                        let bp = self.brush_params();
-                        let col = egui::Color32::from_rgba_unmultiplied(
-                            bp.color.r,
-                            bp.color.g,
-                            bp.color.b,
-                            255,
-                        );
-                        ui.painter()
-                            .line_segment([a, b], egui::Stroke::new(w, col));
+                let mut path: Vec<egui::Pos2> = Vec::new();
+                if let Some(p) = emitted_before {
+                    path.push(p);
+                } else if let Some(p) = self.ink_last {
+                    path.push(p);
+                }
+                path.extend(frame_pts.iter().copied());
+                if let Some(p) = hover {
+                    path.push(p);
+                }
+                if path.len() >= 2 {
+                    let w = (self.brush_size * self.view.scale).max(2.0);
+                    let r = w * 0.5;
+                    let bp = self.brush_params();
+                    let col = egui::Color32::from_rgba_unmultiplied(
+                        bp.color.r,
+                        bp.color.g,
+                        bp.color.b,
+                        255,
+                    );
+                    let painter = ui.painter();
+                    // 圆头接点（每点画圆 = 平滑转角）
+                    for pt in &path {
+                        painter.circle_filled(self.view.doc_to_screen(*pt), r, col);
+                    }
+                    for pair in path.windows(2) {
+                        let a = self.view.doc_to_screen(pair[0]);
+                        let b = self.view.doc_to_screen(pair[1]);
+                        painter.line_segment([a, b], egui::Stroke::new(w, col));
                     }
                 }
                 if let Some(p) = hover {
