@@ -187,10 +187,8 @@ pub fn install() {
             // 注意：不要调用 RegisterPointerInputTarget——它会把鼠标输入也转成
             // WM_POINTER（界面库不认），导致鼠标/笔在窗口内"停摆"。
             // 笔类 WM_POINTER 在 PMv2 感知窗口上会自动送达，无需注册。
-            // WinTab 协议回退（国产数位板驱动）
+            // WinTab 上下文仍打开（部分驱动支持），但不做鼠标桥接（避免干扰）
             crate::wintab::install(hwnd);
-            // HID 原始输入抓包（反解析压感）
-            crate::hidcap::install(hwnd);
         }
     }
 }

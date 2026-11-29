@@ -827,7 +827,7 @@ impl App {
         // 确保拆分缓存（首笔构建一次，跨笔复用）
         self.ensure_split_cache(idx);
         // 立即显示起点
-        if let Some(delta) = self.stroke_delta.take() {
+        if let Some(delta) = self.stroke_delta {
             self.refresh_split_region(idx, delta);
         }
     }
@@ -1172,11 +1172,11 @@ impl App {
                         }
                     }
                 }
-                // 实时合成（只算新增脏区）+ 局部上传 + 覆盖绘制
+                // 实时合成（全程包围盒：平滑曲线可能向后延伸，必须整段覆盖）+ 局部上传
                 if let Some((idx, _)) = &self.session {
                     let idx = *idx;
-                    if let Some(delta) = self.stroke_delta.take() {
-                        self.refresh_split_region(idx, delta);
+                    if let Some(bbox) = self.stroke_delta {
+                        self.refresh_split_region(idx, bbox);
                     }
                 }
                 if let Some(t) = &self.tex {

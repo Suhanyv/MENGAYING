@@ -163,37 +163,8 @@ pub fn handle_packet(l: LPARAM, w: WPARAM) {
     let ty = az_deg.to_radians().cos() * elev;
     crate::pen::update(pressure, tx.clamp(-90.0, 90.0), ty.clamp(-90.0, 90.0), true);
 
-    // 笔位置桥接：板面坐标 → 屏幕坐标 → 移动系统光标（界面库只认鼠标）
-    if let Ok(m) = MAP.lock() {
-        if let Some(map) = *m {
-            let map_pt = |v: u32, org: i64, ext: i64, out_org: i64, out_ext: i64| -> i64 {
-                if ext <= 0 {
-                    return 0;
-                }
-                out_org + (v as i64 - org) * out_ext / ext
-            };
-            let sx = map_pt(pkt.x, map[0], map[2], map[4], map[6]);
-            let sy = map_pt(pkt.y, map[1], map[3], map[5], map[7]);
-            if sx >= -30000 && sy >= -30000 && sx <= 30000 && sy <= 30000 {
-                unsafe {
-                    set_cursor_pos(sx as i32, sy as i32);
-                }
-            }
-            // 按键桥接：bit0 = 笔尖
-            let btn = (pkt.buttons & 0x01) != 0;
-            let last = LAST_BUTTONS.load(Ordering::Relaxed) & 0x01 != 0;
-            if btn != last {
-                LAST_BUTTONS.store(pkt.buttons as usize, Ordering::Relaxed);
-                unsafe {
-                    if btn {
-                        mouse_event(0x0002, 0, 0); // LEFTDOWN
-                    } else {
-                        mouse_event(0x0004, 0, 0); // LEFTUP
-                    }
-                }
-            }
-        }
-    }
+    // 笔位置桥接：暂时禁用（鼠标事件合成会干扰界面输入，等驱动确认支持后再启用）
+    let _ = (pkt.x, pkt.y, pkt.buttons);
 }
 
 fn wintab_dll_addr(name: &'static [u8]) -> usize {
