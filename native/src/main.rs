@@ -139,9 +139,6 @@ struct App {
     // 笔迹
     drawing: bool,
     session: Option<(usize, StrokeSession)>,
-    stroke_snapshot: Option<Raster>,
-    stroke_pts: Vec<BrushPoint>,
-    stroke_bbox: Option<[i32; 4]>,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -199,6 +196,8 @@ struct App {
     // 应用内确认框
     confirm: Option<Confirm>,
     open_pending: bool,
+    // 诊断
+    last_frame_ms: f32,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -440,9 +439,6 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
-            stroke_snapshot: None,
-            stroke_pts: Vec::new(),
-            stroke_bbox: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -489,6 +485,7 @@ impl App {
             right_width,
             confirm: None,
             open_pending: false,
+            last_frame_ms: 0.0,
         }
     }
 
@@ -607,9 +604,6 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
-            stroke_snapshot: None,
-            stroke_pts: Vec::new(),
-            stroke_bbox: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -656,6 +650,7 @@ impl App {
             right_width: self.right_width,
             confirm: None,
             open_pending: false,
+            last_frame_ms: 0.0,
         };
     }
 
@@ -761,113 +756,45 @@ impl App {
         self.eng.history.cancel();
         self.eng.history.begin_layer(&self.eng.doc, idx);
         let (pr, tx, ty) = self.pen_input();
-        self.stroke_snapshot = Some(self.eng.doc.layers[idx].raster.clone());
-        self.stroke_pts = vec![BrushPoint {
+        let pt = BrushPoint {
             x: doc_pt.x,
             y: doc_pt.y,
             pressure: pr,
             tilt_x: tx,
             tilt_y: ty,
-        }];
-        self.stroke_bbox = None;
-        self.grow_bbox(doc_pt.x, doc_pt.y);
+        };
+        let sess = StrokeSession::begin(self.brush_params(), pt, self.eng.brush_image.clone());
+        self.session = Some((idx, sess));
         self.drawing = true;
         self.ink_last = Some(doc_pt);
-        self.redraw_stroke();
+        self.refresh_split(idx);
     }
 
-    /// 笔迹脏矩形（含倾斜椭圆最大半径余量）
-    fn grow_bbox(&mut self, x: f32, y: f32) {
-        let m = (self.brush_size * 2.6).max(8.0) + 4.0;
-        let b = [x - m, y - m, x + m, y + m];
-        match &mut self.stroke_bbox {
-            Some(cur) => {
-                cur[0] = cur[0].min(b[0] as i32);
-                cur[1] = cur[1].min(b[1] as i32);
-                cur[2] = cur[2].max(b[2] as i32);
-                cur[3] = cur[3].max(b[3] as i32);
-            }
-            None => self.stroke_bbox = Some([b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]),
-        }
-    }
-
-    /// 仅追加点（批量喂点时最后统一重画）
+    /// 追加点进持久会话（引擎平滑渐进发出）
     fn stroke_append(&mut self, doc_pt: egui::Pos2) {
         let (pr, tx, ty) = self.pen_input();
-        self.stroke_pts.push(BrushPoint {
-            x: doc_pt.x,
-            y: doc_pt.y,
-            pressure: pr,
-            tilt_x: tx,
-            tilt_y: ty,
-        });
-        self.grow_bbox(doc_pt.x, doc_pt.y);
-    }
-
-    /// 整笔重画（脏矩形管线）：只回滚脏区域 → 全部点重新走平滑引擎 → 局部上传
-    fn redraw_stroke(&mut self) {
-        let Some(bbox) = self.stroke_bbox else { return };
-        if self.stroke_pts.is_empty() {
-            return;
-        }
-        let idx = self.active_layer;
-        let (dw, dh) = (self.eng.doc.w as i32, self.eng.doc.h as i32);
-        let bx0 = bbox[0].max(0) as usize;
-        let by0 = bbox[1].max(0) as usize;
-        let bx1 = (bbox[2].min(dw - 1)) as usize;
-        let by1 = (bbox[3].min(dh - 1)) as usize;
-        let params = self.brush_params();
-        let img = self.eng.brush_image.clone();
-        let first = self.stroke_pts[0];
-        let rest = &self.stroke_pts[1..];
-        {
-            let snap = self.stroke_snapshot.as_ref().unwrap();
-            let raster = &mut self.eng.doc.layers[idx].raster;
-            let stride = raster.w as usize;
-            // 只回滚脏区域
-            for y in by0..=by1 {
-                let base = y * stride;
-                raster.px[base + bx0..base + bx1 + 1]
-                    .copy_from_slice(&snap.px[base + bx0..base + bx1 + 1]);
-            }
-            // 整笔重画（平滑曲线直达最新采样点）
-            let mut sess = StrokeSession::begin(params, first, img);
-            sess.append(raster, None, rest);
-            sess.finish(raster, None);
-        }
-        self.refresh_split(idx);
-        // 局部纹理上传（仅脏矩形）
-        let rw = bx1 - bx0 + 1;
-        let rh = by1 - by0 + 1;
-        let out = &self.eng.out_rgba;
-        let ow = out.w as usize;
-        let mut pixels: Vec<egui::Color32> = Vec::with_capacity(rw * rh);
-        for y in by0..=by1 {
-            let base = y * ow;
-            for x in bx0..=bx1 {
-                let i = (base + x) * 4;
-                pixels.push(egui::Color32::from_rgba_unmultiplied(
-                    out.px[i],
-                    out.px[i + 1],
-                    out.px[i + 2],
-                    out.px[i + 3],
-                ));
-            }
-        }
-        if let Some(t) = &mut self.tex {
-            let img = egui::ColorImage { size: [rw, rh], pixels };
-            t.set_partial([bx0, by0], img, egui::TextureOptions::LINEAR);
+        if let Some((idx, sess)) = &mut self.session {
+            sess.append(
+                &mut self.eng.doc.layers[*idx].raster,
+                None,
+                &[BrushPoint {
+                    x: doc_pt.x,
+                    y: doc_pt.y,
+                    pressure: pr,
+                    tilt_x: tx,
+                    tilt_y: ty,
+                }],
+            );
         }
     }
 
     fn stroke_end(&mut self) {
-        self.redraw_stroke();
-        if self.eng.history.commit("画笔".to_owned(), &self.eng.doc) {
-            self.dirty = true;
+        if let Some((idx, mut sess)) = self.session.take() {
+            sess.finish(&mut self.eng.doc.layers[idx].raster, None);
+            if self.eng.history.commit("画笔".to_owned(), &self.eng.doc) {
+                self.dirty = true;
+            }
         }
-        self.stroke_snapshot = None;
-        self.stroke_pts.clear();
-        self.stroke_bbox = None;
         self.drawing = false;
         self.ink_last = None;
         self.last_change = std::time::Instant::now();
@@ -1039,10 +966,27 @@ impl App {
             draw_doc(ui, &self.view, tex.id(), checker, doc_w, doc_h);
         }
 
+        // 诊断信息（帧耗时等）
+        if self.last_frame_ms > 0.0 {
+            ui.painter().text(
+                rect.left_top() + egui::vec2(8.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                format!("帧 {:.1}ms · 缩放 {:.0}%", self.last_frame_ms, self.view.scale * 100.0),
+                egui::FontId::monospace(12.0),
+                egui::Color32::from_rgb(150, 160, 180),
+            );
+        }
+
         let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
 
-        // 画笔/橡皮（整笔重画：笔尖即平滑曲线终点）
+        // 画笔/橡皮：持久会话渐进平滑 + 单段墨线补尾
         if matches!(self.tool, Tool::Brush | Tool::Eraser) && primary_ok {
+            // 喂点前引擎已发出的位置（墨线锚点）
+            let emitted_before = self
+                .session
+                .as_ref()
+                .and_then(|(_, s)| s.last_point())
+                .map(|bp| egui::pos2(bp.x, bp.y));
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(p) = hover {
                     self.stroke_begin(p);
@@ -1071,9 +1015,13 @@ impl App {
                         }
                     }
                 }
-                // 整笔重画（平滑曲线直达最新采样点）
-                self.redraw_stroke();
-                // 同帧覆盖绘制（纹理已局部更新，无需全图上传）
+                // 实时合成 + 同帧全量上传 + 覆盖绘制（毛刺/错位全部消失，逻辑最简单）
+                if let Some((idx, _)) = &self.session {
+                    let idx = *idx;
+                    self.refresh_split(idx);
+                }
+                self.upload_tex(ui.ctx());
+                self.last_upload = std::time::Instant::now();
                 if let Some(t) = &self.tex {
                     let checker = self.checker_tex.as_ref().map(|c| c.id());
                     let (dw, dh) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
@@ -1083,6 +1031,29 @@ impl App {
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
                 self.stroke_end();
+            }
+            // 单段墨线：引擎已发位置 → 笔尖（圆头）
+            if self.drawing {
+                let prev = emitted_before.or(self.ink_last);
+                if let (Some(prev), Some(p)) = (prev, hover) {
+                    let w = (self.brush_size * self.view.scale).max(2.0);
+                    let r = w * 0.5;
+                    let bp = self.brush_params();
+                    let col = egui::Color32::from_rgba_unmultiplied(
+                        bp.color.r,
+                        bp.color.g,
+                        bp.color.b,
+                        255,
+                    );
+                    let painter = ui.painter();
+                    let a = self.view.doc_to_screen(prev);
+                    let b = self.view.doc_to_screen(p);
+                    painter.line_segment([a, b], egui::Stroke::new(w, col));
+                    painter.circle_filled(b, r, col);
+                }
+                if let Some(p) = hover {
+                    self.ink_last = Some(p);
+                }
             }
             // 笔刷光标
             if let Some(p) = hover {
@@ -1320,6 +1291,14 @@ impl App {
         ui.ctx().input(|i| {
             use egui::Key;
             if i.key_pressed(Key::Escape) {
+                // 取消进行中的笔画（回滚）
+                if self.drawing {
+                    self.session = None;
+                    self.eng.history.cancel_restore(&mut self.eng.doc);
+                    self.drawing = false;
+                    self.ink_last = None;
+                    self.refresh_composite();
+                }
                 self.eng.doc.selection.clear();
                 self.eng.doc.sel_active = false;
             }
@@ -1996,6 +1975,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_start = std::time::Instant::now();
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
             self.menu(ui);
         });
@@ -2132,6 +2112,7 @@ impl eframe::App for App {
         if self.drawing {
             ctx.request_repaint();
         }
+        self.last_frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
     }
 }
 
