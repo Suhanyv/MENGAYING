@@ -139,6 +139,7 @@ struct App {
     // 笔迹
     drawing: bool,
     session: Option<(usize, StrokeSession)>,
+    stroke_bbox: Option<[i32; 4]>,
     // 矩形选区
     sel_start: Option<egui::Pos2>,
     sel_cur: Option<egui::Pos2>,
@@ -200,6 +201,10 @@ struct App {
     last_frame_ms: f32,
     frame_count: u64,
     show_nav: bool,
+    last_comp_ms: f32,
+    last_upload_ms: f32,
+    perf_max_ms: f32,
+    perf_log_t: std::time::Instant,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -458,6 +463,7 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
+            stroke_bbox: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -507,6 +513,10 @@ impl App {
             last_frame_ms: 0.0,
             frame_count: 0,
             show_nav: true,
+            last_comp_ms: 0.0,
+            last_upload_ms: 0.0,
+            perf_max_ms: 0.0,
+            perf_log_t: std::time::Instant::now(),
         }
     }
 
@@ -535,6 +545,7 @@ impl App {
 
     /// 笔画期间实时合成：拆分缓存（底层 ⊕ 活动层 ⊕ 上层），每帧仅混合活动层
     fn refresh_split(&mut self, idx: usize) {
+        let t0 = std::time::Instant::now();
         let (w, h) = (self.eng.doc.w, self.eng.doc.h);
         let valid = self
             .eng
@@ -569,9 +580,11 @@ impl App {
             }
         }
         self.tex_dirty = true;
+        self.last_comp_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
     fn upload_tex(&mut self, ctx: &egui::Context) {
+        let t0 = std::time::Instant::now();
         let r = &self.eng.out_rgba;
         let img = egui::ColorImage::from_rgba_unmultiplied([r.w as usize, r.h as usize], &r.px);
         // 复用已有纹理（原地更新，避免每帧新建 GPU 纹理导致卡顿）
@@ -598,6 +611,7 @@ impl App {
             let ci = egui::ColorImage { size: [s, s], pixels: px };
             self.checker_tex = Some(ctx.load_texture("checker", ci, egui::TextureOptions::NEAREST));
         }
+        self.last_upload_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
     // ---------- 文档操作 ----------
@@ -625,6 +639,7 @@ impl App {
             dirty: false,
             drawing: false,
             session: None,
+            stroke_bbox: None,
             sel_start: None,
             sel_cur: None,
             drag_start: None,
@@ -674,6 +689,10 @@ impl App {
             last_frame_ms: 0.0,
             frame_count: 0,
             show_nav: true,
+            last_comp_ms: 0.0,
+            last_upload_ms: 0.0,
+            perf_max_ms: 0.0,
+            perf_log_t: std::time::Instant::now(),
         };
     }
 
@@ -790,10 +809,38 @@ impl App {
         self.session = Some((idx, sess));
         self.drawing = true;
         self.ink_last = Some(doc_pt);
+        self.stroke_bbox = None;
+        self.grow_bbox(doc_pt.x, doc_pt.y);
+        // 确保拆分缓存（首笔构建一次，跨笔复用）
         self.refresh_split(idx);
+        // 立即显示起点
+        if let Some(bbox) = self.stroke_bbox {
+            self.refresh_split_region(idx, bbox);
+        }
     }
 
-    /// 追加点进持久会话（引擎平滑渐进发出）
+    /// 笔迹脏矩形（含倾斜椭圆/自定义笔触最大半径余量）
+    fn grow_bbox(&mut self, x: f32, y: f32) {
+        let img_max = self
+            .eng
+            .brush_image
+            .as_ref()
+            .map(|(w, h, _)| (*w.max(h)) as f32)
+            .unwrap_or(0.0);
+        let m = (self.brush_size * 1.35).max(img_max * 0.8) + 8.0;
+        let b = [x - m, y - m, x + m, y + m];
+        match &mut self.stroke_bbox {
+            Some(cur) => {
+                cur[0] = cur[0].min(b[0] as i32);
+                cur[1] = cur[1].min(b[1] as i32);
+                cur[2] = cur[2].max(b[2] as i32);
+                cur[3] = cur[3].max(b[3] as i32);
+            }
+            None => self.stroke_bbox = Some([b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]),
+        }
+    }
+
+    /// 仅追加点（批量喂点时最后统一重画）
     fn stroke_append(&mut self, doc_pt: egui::Pos2) {
         let (pr, tx, ty) = self.pen_input();
         if let Some((idx, sess)) = &mut self.session {
@@ -809,6 +856,75 @@ impl App {
                 }],
             );
         }
+        self.grow_bbox(doc_pt.x, doc_pt.y);
+    }
+
+    /// 笔画期间：只合成脏区域（base/above 用拆分缓存，活动层区域叠加）+ 局部上传
+    fn refresh_split_region(&mut self, idx: usize, bbox: [i32; 4]) {
+        let t0 = std::time::Instant::now();
+        let (dw, dh) = (self.eng.doc.w as i32, self.eng.doc.h as i32);
+        let x0 = bbox[0].max(0) as u32;
+        let y0 = bbox[1].max(0) as u32;
+        let x1 = (bbox[2].min(dw - 1).max(0)) as u32 + 1;
+        let y1 = (bbox[3].min(dh - 1).max(0)) as u32 + 1;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.refresh_split(idx);
+        if let Some((_, _, base, above)) = &self.eng.comp_cache {
+            // 区域重建：base → 活动层 → above
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    self.eng.out_rgba.set(x, y, base.get(x, y));
+                }
+            }
+            if let Some(l) = self.eng.doc.layers.get(idx) {
+                if l.visible {
+                    mengaying_engine::composite::over_layer_region(
+                        &mut self.eng.out_rgba,
+                        l,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                    );
+                }
+            }
+            mengaying_engine::composite::over_raster_region(
+                &mut self.eng.out_rgba,
+                above,
+                mengaying_engine::types::BlendMode::Normal,
+                1.0,
+                None,
+                x0,
+                y0,
+                x1,
+                y1,
+            );
+        }
+        // 局部纹理上传
+        let rw = (x1 - x0) as usize;
+        let rh = (y1 - y0) as usize;
+        let out = &self.eng.out_rgba;
+        let ow = out.w as usize;
+        let mut pixels: Vec<egui::Color32> = Vec::with_capacity(rw * rh);
+        for y in y0..y1 {
+            let base_i = (y as usize) * ow;
+            for x in x0..x1 {
+                let i = (base_i + x as usize) * 4;
+                pixels.push(egui::Color32::from_rgba_unmultiplied(
+                    out.px[i],
+                    out.px[i + 1],
+                    out.px[i + 2],
+                    out.px[i + 3],
+                ));
+            }
+        }
+        if let Some(t) = &mut self.tex {
+            let img = egui::ColorImage { size: [rw, rh], pixels };
+            t.set_partial([x0 as usize, y0 as usize], img, egui::TextureOptions::LINEAR);
+        }
+        self.last_comp_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
     fn stroke_end(&mut self) {
@@ -820,8 +936,11 @@ impl App {
         }
         self.drawing = false;
         self.ink_last = None;
+        self.stroke_bbox = None;
         self.last_change = std::time::Instant::now();
-        self.refresh_composite();
+        // 最终全量显示（保留拆分缓存供下一笔复用）
+        self.eng.refresh_composite();
+        self.tex_dirty = true;
     }
 
     /// 单图层操作（带历史提交）
@@ -1038,13 +1157,11 @@ impl App {
                         }
                     }
                 }
-                // 实时合成 + 同帧全量上传 + 覆盖绘制（毛刺/错位全部消失，逻辑最简单）
-                if let Some((idx, _)) = &self.session {
+                // 实时合成（只算脏区域）+ 局部上传 + 覆盖绘制
+                if let (Some((idx, _)), Some(bbox)) = (&self.session, self.stroke_bbox) {
                     let idx = *idx;
-                    self.refresh_split(idx);
+                    self.refresh_split_region(idx, bbox);
                 }
-                self.upload_tex(ui.ctx());
-                self.last_upload = std::time::Instant::now();
                 if let Some(t) = &self.tex {
                     let (dw, dh) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
                     // 只重画纹理层（底衬/棋盘格/边框本帧已画过）
@@ -2190,6 +2307,23 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.last_frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        self.perf_max_ms = self.perf_max_ms.max(self.last_frame_ms);
+        // 每 3 秒写性能日志
+        if self.perf_log_t.elapsed() > std::time::Duration::from_secs(3) {
+            self.perf_log_t = std::time::Instant::now();
+            let _ = std::fs::write(
+                "F:\\temp\\native-perf.log",
+                format!(
+                    "帧 {:.1}ms (峰值 {:.1}) · 合成 {:.1}ms · 上传 {:.1}ms · 作画 {}",
+                    self.last_frame_ms,
+                    self.perf_max_ms,
+                    self.last_comp_ms,
+                    self.last_upload_ms,
+                    self.drawing
+                ),
+            );
+            self.perf_max_ms = 0.0;
+        }
     }
 }
 

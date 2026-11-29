@@ -124,3 +124,97 @@ pub fn over_raster(dst: &mut Raster, src: &Raster, mode: BlendMode, opacity: f32
 pub fn over_layer(dst: &mut Raster, src: &Layer) {
     over_raster(dst, &src.raster, src.blend, src.opacity, src.mask.as_ref());
 }
+
+/// 区域合成：src 叠加到 dst 的 [x0,x1)×[y0,y1)（实时预览用，只算脏区域）
+#[allow(clippy::too_many_arguments)]
+pub fn over_raster_region(
+    dst: &mut Raster,
+    src: &Raster,
+    mode: BlendMode,
+    opacity: f32,
+    mask: Option<&crate::mask::Mask>,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) {
+    let alpha_scale = opacity.clamp(0.0, 1.0);
+    let x0 = x0.min(dst.w.min(src.w));
+    let y0 = y0.min(dst.h.min(src.h));
+    let x1 = x1.min(dst.w.min(src.w));
+    let y1 = y1.min(dst.h.min(src.h));
+    if mode == BlendMode::Erase {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let mut sa = src.get(x, y).a as f32 / 255.0 * alpha_scale;
+                if let Some(m) = mask {
+                    sa *= m.value(x, y) as f32 / 255.0;
+                }
+                if sa <= 0.0 {
+                    continue;
+                }
+                let b = dst.get(x, y);
+                let ba = b.a as f32 / 255.0;
+                let ao = ba * (1.0 - sa);
+                dst.set(
+                    x,
+                    y,
+                    Rgba::new(b.r, b.g, b.b, (ao * 255.0).round().clamp(0.0, 255.0) as u8),
+                );
+            }
+        }
+        return;
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let s = src.get(x, y);
+            let mut sa = s.a as f32 / 255.0 * alpha_scale;
+            if let Some(m) = mask {
+                sa *= m.value(x, y) as f32 / 255.0;
+            }
+            if sa <= 0.0 {
+                continue;
+            }
+            let b = dst.get(x, y);
+            let ba = b.a as f32 / 255.0;
+            let ao = sa + ba * (1.0 - sa);
+            if ao <= 0.0 {
+                dst.set(x, y, Rgba::TRANSPARENT);
+                continue;
+            }
+            let (cbr, cbg, cbb) = (b.r as f32 / 255.0, b.g as f32 / 255.0, b.b as f32 / 255.0);
+            let (csr, csg, csb) = (s.r as f32 / 255.0, s.g as f32 / 255.0, s.b as f32 / 255.0);
+            let br = blend(mode, cbr, csr);
+            let bg = blend(mode, cbg, csg);
+            let bb = blend(mode, cbb, csb);
+            let or = (sa * (1.0 - ba) * csr + ba * (1.0 - sa) * cbr + sa * ba * br) / ao;
+            let og = (sa * (1.0 - ba) * csg + ba * (1.0 - sa) * cbg + sa * ba * bg) / ao;
+            let ob = (sa * (1.0 - ba) * csb + ba * (1.0 - sa) * cbb + sa * ba * bb) / ao;
+            let c = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst.set(x, y, Rgba::new(c(or), c(og), c(ob), c(ao)));
+        }
+    }
+}
+
+/// 区域合成：图层属性 + 蒙版
+#[allow(clippy::too_many_arguments)]
+pub fn over_layer_region(
+    dst: &mut Raster,
+    src: &Layer,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) {
+    over_raster_region(
+        dst,
+        &src.raster,
+        src.blend,
+        src.opacity,
+        src.mask.as_ref(),
+        x0,
+        y0,
+        x1,
+        y1,
+    );
+}
