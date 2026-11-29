@@ -1,41 +1,60 @@
-# MENGAYING 🎨
+# MENGAYING
 
-一个全新的类画图软件（Windows 桌面应用）。
+一款轻量绘画软件。原生 Windows 应用（Rust + egui），自研位图引擎，启动快、大画布下笔画依然丝滑。
 
-- **架构**：Tauri 2 桌面壳 + Rust 核心引擎（编译为 WASM）+ TypeScript/WebGL2 画布前端
-- **引擎**（`engine/`，纯 Rust）：文档模型、多图层、画笔、选区、滤镜、历史、PNG/JPG 编解码、工程文件
-- **前端**（`src/`，TypeScript）：PS 风格深色界面、WebGL2 合成显示、工具与面板、中英双语 i18n、API 扩展框架
-- **桌面壳**（`src-tauri/`，Rust）：文件对话框、文件读写、外部 API 代理、设置存储
+## 特性
 
-## 环境要求（全部位于 F 盘）
+- **原生程序**：不含 WebView/浏览器壳，单文件 exe 约 5.7 MB
+- **丝滑笔画**：持久笔迹会话 + 中点贝塞尔平滑，大画布实时合成（区域混合）
+- **画笔/橡皮**：压力感应（Windows Ink / WinTab / HID 三通道就绪）、倾斜、5 种笔尖
+- **图层系统**：13 种混合模式、透明度、蒙版、增删/复制/排序
+- **编辑工具**：矩形选区、油漆桶、渐变（线性/径向）、形状、文字、吸管、移动
+- **滤镜**：模糊、亮度/对比度、HSL
+- **历史**：50 步撤销/重做，差分压缩（XOR-diff），内存占用可控
+- **视图**：缩放、平移、画布旋转（左转/右转/回正）
+- **界面**：5 套主题、左右面板可调宽可隐藏，中文字体自动加载
+- **自动保存**：每 90 秒，启动时可恢复
 
-| 组件                    | 位置                       |
-| --------------------- | ------------------------ |
-| Rust 工具链 (rustup)     | `F:\rustup` / `F:\cargo` |
-| Node.js               | `F:\node`                |
-| pnpm                  | `F:\node\pnpm.cmd`       |
-| VS Build Tools (MSVC) | `F:\BuildTools`          |
-| pnpm 存储               | `F:\pnpm-store`          |
-| npm 缓存                | `F:\npm-cache`           |
-| 应用数据                  | `F:\MENGAYINGData`       |
+## 构建
 
-## 开发
+需要 Rust 工具链（stable）与 Windows 系统。
 
-```powershell
-$env:PATH = "F:\node;F:\cargo\bin;" + $env:PATH
-$env:RUSTUP_HOME = "F:\rustup"; $env:CARGO_HOME = "F:\cargo"
-pnpm install
-pnpm build:wasm      # 编译 Rust 引擎 → WASM
-pnpm tauri dev       # 启动桌面应用（开发模式）
+```bash
+# 主程序（原生版）
+cargo build -p mengaying-native --release
+# 产物：target/release/mengaying-native.exe
+
+# 安装向导（可选；需先构建主程序）
+cargo build -p mengaying-setup --release
+# 产物：target/release/mengaying-setup.exe
 ```
 
-## 运行 / 构建
+引擎冒烟测试：
 
-- **便携版（推荐）**：`F:\MEngAYiNg\target\release\mengaying.exe`，直接双击运行
-- 完整安装包：`pnpm tauri build`，产物在 `src-tauri\target\release\bundle\`
+```bash
+node scripts/smoke-test.mjs
+```
 
-## 文档
+## 项目结构
 
-- 使用指南：[docs/USER\_GUIDE.md](docs/USER_GUIDE.md)
-- 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
+```
+engine/     位图引擎（Raster/Raster 池、图层合成、画笔、滤镜、选择、历史、编解码）
+native/     原生桌面程序（eframe/egui 界面、笔输入、主题、文字渲染）
+installer/  安装向导（Rust + egui，内嵌主程序）
+src-tauri/  早期 WebView2 版本（保留存档）
+scripts/    构建与测试脚本
+```
+
+## 使用说明
+
+- 桌面文件 `使用说明.txt` 含快捷键表
+- **性能提示**：如遇卡顿，请在图层面板删除「背景」层（全白不透明背景层会明显拖慢绘制）
+- **数位板**：使用 Windows Ink 标准通道，Wacom 等主流品牌开箱即用；部分国产驱动（如 UGEE）仅向自家 SDK 程序发送笔数据，此时笔按鼠标模式工作、无压感
+
+## 数据位置
+
+文档自动保存：`F:\MENGAYINGData\autosave.mya`（无 F 盘时回退 `%LOCALAPPDATA%\MENGAYING`）
+
+## 许可
+
+MIT License，详见 [LICENSE](LICENSE)。

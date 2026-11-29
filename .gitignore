@@ -8,3 +8,13 @@ public/engine/engine.wasm
 .DS_Store
 Thumbs.db
 .vite/
+# DSH 沙箱 ACL 恢复产物（与本项目无关）
+.acl-recovery/
+
+# 文档/日志/发布产物
+*.mya
+native-perf.log
+native-pen.log
+native-layers.log
+hid-reports.log
+hid-caps.log
