@@ -198,6 +198,57 @@ pub fn stamp_tipped(
     }
 }
 
+/// 自定义图像笔触：沿方向旋转的图像印章（用前景色着色）
+fn stamp_image(
+    raster: &mut Raster,
+    mask: Option<&Mask>,
+    x: f32,
+    y: f32,
+    img_w: u32,
+    img_h: u32,
+    img: &[u8],
+    angle: f32,
+    opacity: f32,
+    color: Rgba,
+    erase: bool,
+) {
+    let (w, h) = (img_w as f32, img_h as f32);
+    let cos = angle.cos();
+    let sin = angle.sin();
+    let hw = w / 2.0;
+    let hh = h / 2.0;
+    let ext = (hw * cos.abs() + hh * sin.abs()).max(hw * sin.abs() + hh * cos.abs()) + 1.0;
+    let x0 = ((x - ext).floor() as i64).max(0) as u32;
+    let y0 = ((y - ext).floor() as i64).max(0) as u32;
+    let x1 = ((x + ext).ceil() as i64).clamp(0, raster.w as i64) as u32;
+    let y1 = ((y + ext).ceil() as i64).clamp(0, raster.h as i64) as u32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            if let Some(m) = mask {
+                if !m.get(px, py) {
+                    continue;
+                }
+            }
+            let dx = px as f32 + 0.5 - x;
+            let dy = py as f32 + 0.5 - y;
+            // 逆旋转到图像空间
+            let ix = dx * cos + dy * sin + hw;
+            let iy = -dx * sin + dy * cos + hh;
+            let ixi = ix as i64;
+            let iyi = iy as i64;
+            if ixi < 0 || iyi < 0 || ixi >= img_w as i64 || iyi >= img_h as i64 {
+                continue;
+            }
+            let si = ((iyi * img_w as i64 + ixi) * 4) as usize;
+            let a = (img[si + 3] as f32 / 255.0) * opacity;
+            if a <= 0.0 {
+                continue;
+            }
+            paint_px(raster, px, py, a, color, erase);
+        }
+    }
+}
+
 /// 笔迹会话：输入原始点 → 中点贝塞尔平滑 → 沿路径等距盖章
 pub struct StrokeSession {
     pub params: BrushParams,
@@ -208,12 +259,22 @@ pub struct StrokeSession {
     first: Option<BrushPoint>,
     prev: Option<BrushPoint>,
     last_mid: Option<BrushPoint>,
+    /// 自定义笔触图像
+    image: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl StrokeSession {
-    pub fn begin(params: BrushParams, pt: BrushPoint) -> Self {
+    pub fn begin(params: BrushParams, pt: BrushPoint, image: Option<(u32, u32, Vec<u8>)>) -> Self {
         let radius = (params.size * 0.5).max(0.5);
-        let max_step = (radius * 0.15).max(0.4);
+        let max_step = if params.tip == 4 {
+            if let Some((w, h, _)) = &image {
+                (*w.max(h)) as f32 * 0.3
+            } else {
+                radius * 0.15
+            }
+        } else {
+            (radius * 0.15).max(0.4)
+        };
         Self {
             params,
             radius,
@@ -223,6 +284,7 @@ impl StrokeSession {
             first: Some(pt),
             prev: None,
             last_mid: None,
+            image,
         }
     }
 
@@ -236,6 +298,7 @@ impl StrokeSession {
         pressure: f32,
         tilt_x: f32,
         tilt_y: f32,
+        angle: f32,
     ) {
         let pr = pressure.clamp(0.02, 1.0);
         // 压感曲线
@@ -245,6 +308,30 @@ impl StrokeSession {
             _ => pr,
         };
         let tip = self.params.tip;
+        if tip == 4 {
+            // 自定义笔触：图像印章（前景色着色，压力 → 不透明度）
+            if let Some((w, h, img)) = &self.image {
+                let opacity = if self.params.pressure_opacity {
+                    self.params.opacity * (0.3 + 0.7 * pr)
+                } else {
+                    self.params.opacity
+                };
+                stamp_image(
+                    raster,
+                    mask,
+                    x,
+                    y,
+                    *w,
+                    *h,
+                    img,
+                    angle,
+                    opacity,
+                    self.params.color,
+                    self.params.erase,
+                );
+            }
+            return;
+        }
         let (radius, hardness, opacity) = match tip {
             2 => (
                 // 铅笔：固定大小、硬边（笔尖内忽略硬度），压力 → 不透明度
@@ -302,6 +389,7 @@ impl StrokeSession {
                 if seg < 1e-4 {
                     continue;
                 }
+                let angle = dy.atan2(dx);
                 let mut t = (self.max_step - self.carry) / seg;
                 while t < 1.0 {
                     let x = last.x + dx * t;
@@ -309,13 +397,13 @@ impl StrokeSession {
                     let pr = last.pressure + (pt.pressure - last.pressure) * t;
                     let tx = last.tilt_x + (pt.tilt_x - last.tilt_x) * t;
                     let ty = last.tilt_y + (pt.tilt_y - last.tilt_y) * t;
-                    self.stamp_at(raster, mask, x, y, pr, tx, ty);
+                    self.stamp_at(raster, mask, x, y, pr, tx, ty, angle);
                     t += self.max_step / seg;
                 }
                 let last_t = t - self.max_step / seg;
                 self.carry = (1.0 - last_t) * seg;
             } else {
-                self.stamp_at(raster, mask, pt.x, pt.y, pt.pressure, pt.tilt_x, pt.tilt_y);
+                self.stamp_at(raster, mask, pt.x, pt.y, pt.pressure, pt.tilt_x, pt.tilt_y, 0.0);
             }
             self.last_emitted = Some(pt);
         }
@@ -392,7 +480,7 @@ pub fn stroke(raster: &mut Raster, mask: Option<&Mask>, pts: &[BrushPoint], p: &
     if pts.is_empty() {
         return;
     }
-    let mut s = StrokeSession::begin(*p, pts[0]);
+    let mut s = StrokeSession::begin(*p, pts[0], None);
     s.append(raster, mask, &pts[1..]);
     s.finish(raster, mask);
 }

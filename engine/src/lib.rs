@@ -46,6 +46,8 @@ pub struct Engine {
     pub doc_version: u64,
     /// 复合拆分缓存：(版本, 拆分图层, 下层合成, 上层合成)
     pub comp_cache: Option<(u64, u32, raster::Raster, raster::Raster)>,
+    /// 自定义笔触图像 (w, h, rgba)
+    pub brush_image: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Engine {
@@ -68,6 +70,7 @@ impl Engine {
             clip: None,
             doc_version: 0,
             comp_cache: None,
+            brush_image: None,
         }
     }
 

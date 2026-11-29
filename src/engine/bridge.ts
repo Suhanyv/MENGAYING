@@ -54,6 +54,9 @@ export interface WasmExports {
   mya_brush_append(e: number, ptsPtr: number, ptsCount: number): number;
   mya_brush_end(e: number): number;
   mya_brush_cancel(e: number): number;
+  mya_brush_set_image(e: number, ptr: number, len: number, w: number, h: number): number;
+  mya_brush_clear_image(e: number): number;
+  mya_brush_has_image(e: number): number;
   mya_sel_active(e: number): number;
   mya_sel_set_none(e: number): number;
   mya_sel_set_all(e: number): number;
@@ -486,6 +489,22 @@ export class Engine {
 
   brushCancel(): void {
     this.ex.mya_brush_cancel(this.id);
+  }
+
+  /** 设置自定义笔触图像（RGBA） */
+  setBrushImage(bytes: Uint8Array, w: number, h: number): boolean {
+    const b = this.allocBytes(bytes);
+    const r = this.ex.mya_brush_set_image(this.id, b.ptr, b.len, w, h) === 1;
+    this.freeBytes(b.ptr, b.len);
+    return r;
+  }
+
+  clearBrushImage(): void {
+    this.ex.mya_brush_clear_image(this.id);
+  }
+
+  brushHasImage(): boolean {
+    return this.ex.mya_brush_has_image(this.id) === 1;
   }
 
   // ---------- 选区 ----------

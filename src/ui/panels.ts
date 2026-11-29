@@ -408,6 +408,7 @@ export class BrushPanel {
       ["square", "tip.square"],
       ["pencil", "tip.pencil"],
       ["airbrush", "tip.airbrush"],
+      ["custom", "tip.custom"],
     ];
     for (const [v, key] of tipOpts) {
       const o = document.createElement("option");
@@ -416,12 +417,17 @@ export class BrushPanel {
       tipSel.appendChild(o);
     }
     tipSel.addEventListener("change", () => {
-      const map: Record<string, number> = { round: 0, square: 1, pencil: 2, airbrush: 3 };
-      this.app.state.brushTip = (map[tipSel.value] ?? 0) as 0 | 1 | 2 | 3;
+      const map: Record<string, number> = { round: 0, square: 1, pencil: 2, airbrush: 3, custom: 4 };
+      this.app.state.brushTip = (map[tipSel.value] ?? 0) as 0 | 1 | 2 | 3 | 4;
     });
     this.tipSel = tipSel;
     tRow.appendChild(tipSel);
     this.rootEl.appendChild(tRow);
+
+    // 导入自定义笔触
+    const impBtn = h("button", "icon-btn wide", t("brush.importTip"));
+    impBtn.addEventListener("click", () => void this.app.importBrushTip());
+    this.rootEl.appendChild(impBtn);
   }
 
   render(): void {
@@ -442,7 +448,7 @@ export class BrushPanel {
         : "off";
     this.curveSel.value =
       s.brushPressureCurve === 1 ? "soft" : s.brushPressureCurve === 2 ? "hard" : "linear";
-    const tipMap = ["round", "square", "pencil", "airbrush"];
+    const tipMap = ["round", "square", "pencil", "airbrush", "custom"];
     this.tipSel.value = tipMap[s.brushTip] ?? "round";
   }
 }

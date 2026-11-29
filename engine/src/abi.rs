@@ -801,7 +801,7 @@ pub extern "C" fn mya_brush_begin(
             tilt_x: pts[3],
             tilt_y: pts[4],
         };
-        let mut sess = brush::StrokeSession::begin(p, first);
+        let mut sess = brush::StrokeSession::begin(p, first, eng.brush_image.clone());
         let rest: Vec<BrushPoint> = pts
             .chunks_exact(5)
             .skip(1)
@@ -902,6 +902,37 @@ pub extern "C" fn mya_brush_cancel(e: u32) -> u32 {
         1
     })
     .unwrap_or(0)
+}
+
+/// 设置自定义笔触图像（RGBA，长度 = w*h*4）
+#[no_mangle]
+pub extern "C" fn mya_brush_set_image(e: u32, ptr: u32, len: u32, w: u32, h: u32) -> u32 {
+    with_engine(e, |eng| {
+        if w == 0 || h == 0 || w > 1024 || h > 1024 {
+            return 0;
+        }
+        let bytes = unsafe { slice_at(ptr, len) };
+        if bytes.len() != (w as usize) * (h as usize) * 4 {
+            return 0;
+        }
+        eng.brush_image = Some((w, h, bytes.to_vec()));
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_brush_clear_image(e: u32) -> u32 {
+    with_engine(e, |eng| {
+        eng.brush_image = None;
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn mya_brush_has_image(e: u32) -> u32 {
+    with_engine(e, |eng| eng.brush_image.is_some() as u32).unwrap_or(0)
 }
 
 // ================= 选区 =================
@@ -1906,7 +1937,7 @@ pub extern "C" fn mya_mask_begin(
             pressure_curve: 0,
             tip: 0,
         };
-        let mut sess = brush::StrokeSession::begin(p, v[0]);
+        let mut sess = brush::StrokeSession::begin(p, v[0], None);
         let rest: Vec<BrushPoint> = v.into_iter().skip(1).collect();
         sess.append(&mut scratch, None, &rest);
         eng.mask_scratch = Some((idx, scratch, sess));

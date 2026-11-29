@@ -116,7 +116,7 @@ export class App implements AppLike {
     brushPressureSize: true,
     brushPressureOpacity: true,
     brushPressureCurve: 0 as 0 | 1 | 2,
-    brushTip: 0 as 0 | 1 | 2 | 3,
+    brushTip: 0 as 0 | 1 | 2 | 3 | 4,
     theme: { ...DEFAULT_THEME } as ThemeDef,
     panels: ["nav", "theme", "color", "brush", "layers", "history", "api"] as string[],
     panelCollapsed: {} as Record<string, boolean>,
@@ -212,6 +212,7 @@ export class App implements AppLike {
     void this.loadRecent();
     void this.loadTheme();
     void this.loadPanels();
+    void this.loadCustomBrush();
     void this.restoreAutosavePrompt();
     this.installErrorLogger();
   }
@@ -2257,6 +2258,70 @@ export class App implements AppLike {
       });
     } catch (err) {
       this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  /** 导入自定义笔触（PNG 图像印章） */
+  async importBrushTip(): Promise<void> {
+    try {
+      const bytes = await this.pickOpenImage();
+      if (!bytes) return;
+      const tmp = createEngineFromImage(this.ex, bytes);
+      if (!tmp) {
+        this.toast(t("msg.unsupported"));
+        return;
+      }
+      const { w, h } = tmp.docSize();
+      if (w > 1024 || h > 1024) {
+        tmp.destroy();
+        this.toast(t("msg.failed", { err: "1024px" }));
+        return;
+      }
+      const rgba = tmp.getLayerRgba(0);
+      tmp.destroy();
+      if (this.engine.setBrushImage(rgba, w, h)) {
+        this.state.brushTip = 4;
+        this.refreshBrushUI();
+        this.toast(t("brush.importedTip"));
+        // 持久化到数据目录，下次启动自动加载
+        if (isTauri()) {
+          const { invoke } = await import("@tauri-apps/api/core");
+          const dir = this.dataDir || "F:\\MENGAYINGData";
+          await invoke("write_file_bytes", {
+            path: dir + "\\custom-brush.png",
+            dataBase64: bytesToB64(bytes),
+          });
+        }
+      }
+    } catch (err) {
+      this.toast(t("msg.failed", { err: String(err) }));
+    }
+  }
+
+  /** 启动时加载已保存的自定义笔触 */
+  async loadCustomBrush(): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const dir = this.dataDir || "F:\\MENGAYINGData";
+      const path = dir + "\\custom-brush.png";
+      const exists = (await invoke("file_exists", { path })) as boolean;
+      if (!exists) return;
+      const b64 = (await invoke("read_file_bytes", { path })) as string;
+      const bytes = b64ToBytes(b64);
+      const tmp = createEngineFromImage(this.ex, bytes);
+      if (!tmp) return;
+      const { w, h } = tmp.docSize();
+      if (w <= 1024 && h <= 1024) {
+        const rgba = tmp.getLayerRgba(0);
+        if (this.engine.setBrushImage(rgba, w, h)) {
+          this.state.brushTip = 4;
+        }
+      }
+      tmp.destroy();
+      this.refreshBrushUI();
+    } catch {
+      // 静默
     }
   }
 
