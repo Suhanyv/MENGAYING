@@ -189,6 +189,17 @@ check("mya_clip_paste", pasteIdx !== 0xffffffff && ex.mya_layer_count(e) === lay
   check("竞技场压力分配（混合尺寸）", arenaOk);
 }
 
+// 形状工具
+check(
+  "mya_shape(矩形描边)",
+  ex.mya_shape(e, 1, 1, 5, 5, 40, 30, 6, 1, 1, blue, 1, blue, 0) === 1,
+);
+check(
+  "mya_shape(椭圆填充)",
+  ex.mya_shape(e, 1, 2, 10, 10, 30, 30, 6, 1, 1, blue, 0, red, 1) === 1,
+);
+check("mya_shape(直线)", ex.mya_shape(e, 1, 0, 0, 0, 47, 47, 4, 1, 1, green, 1, green, 0) === 1);
+
 // ================= 重启恢复后能否作画（回归） =================
 {
   // 导出工程字节

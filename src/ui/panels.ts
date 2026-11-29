@@ -3,6 +3,7 @@
 import type { App } from "../app";
 import { t } from "../i18n";
 import { hexToRgb, rgbToHex } from "../engine/bridge";
+import { showContextMenu } from "./contextmenu";
 
 function h(tag: string, cls: string, text?: string): HTMLElement {
   const el = document.createElement(tag);
@@ -225,6 +226,39 @@ export class LayersPanel {
       row.append(eye, cv, meta);
       row.addEventListener("click", () => {
         this.app.setActiveLayer(i);
+      });
+      // 图层行右键菜单
+      row.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.app.setActiveLayer(i);
+        const hasMask = eng.layerHasMask(i);
+        showContextMenu(e.clientX, e.clientY, [
+          {
+            kind: "action",
+            label: t("layers.rename"),
+            onClick: () => {
+              const nameEl = row.querySelector<HTMLElement>(".layer-name");
+              if (nameEl) this.startRename(row, nameEl, i);
+            },
+          },
+          {
+            kind: "action",
+            label: t("layers.visible"),
+            onClick: () => this.app.commitLayer(t("layers.visible"), () => eng.setLayerVisible(i, !eng.layerVisible(i))),
+          },
+          { kind: "action", label: t("layers.duplicate"), onClick: () => this.app.duplicateLayerAction() },
+          "sep",
+          { kind: "action", label: t("layers.up"), onClick: () => this.app.moveLayerAction(1) },
+          { kind: "action", label: t("layers.down"), onClick: () => this.app.moveLayerAction(-1) },
+          "sep",
+          {
+            kind: "action",
+            label: t(hasMask ? "mask.remove" : "mask.add"),
+            onClick: () => this.app.toggleMaskAction(),
+          },
+          { kind: "action", label: t("layers.delete"), onClick: () => this.app.deleteLayerAction() },
+        ]);
       });
       this.list.appendChild(row);
     }

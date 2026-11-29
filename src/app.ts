@@ -26,6 +26,7 @@ import { MoveTool } from "./tools/move";
 import { BucketTool } from "./tools/bucket";
 import { GradientTool } from "./tools/gradient";
 import { CropTool } from "./tools/crop";
+import { ShapeTool } from "./tools/shape";
 import { MenuBar, type MenuDef, type MenuEntry } from "./ui/menubar";
 import { showModal, confirm } from "./ui/modal";
 import { showContextMenu, type CtxRow } from "./ui/contextmenu";
@@ -33,6 +34,11 @@ import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
 import { ApiPanel } from "./api/panel";
 import { t, setLang, type Lang } from "./i18n";
 import { isTauri, b64ToBytes, bytesToB64, clipboardWriteImage, clipboardReadImage } from "./util";
+
+/** 工具标签去掉快捷键后缀（历史记录显示用） */
+function tl(key: string): string {
+  return t(key).replace(/\s*\([^)]*\)\s*$/, "");
+}
 
 const TOOL_CTORS = [
   BrushTool,
@@ -47,6 +53,7 @@ const TOOL_CTORS = [
   BucketTool,
   GradientTool,
   CropTool,
+  ShapeTool,
   HandTool,
   ZoomTool,
 ] as const;
@@ -64,6 +71,7 @@ const TOOL_GLYPHS: Record<string, string> = {
   bucket: "G",
   gradient: "Q",
   crop: "C",
+  shape: "U",
   hand: "H",
   zoom: "Z",
 };
@@ -81,6 +89,7 @@ const SHORTCUT_TOOLS: Record<string, string> = {
   g: "bucket",
   q: "gradient",
   c: "crop",
+  u: "shape",
   h: "hand",
   z: "zoom",
 };
@@ -100,6 +109,7 @@ export class App implements AppLike {
     projectPath: null as string | null,
     maskEditing: false,
     recentPaths: [] as string[],
+    shapeKind: 1 as 0 | 1 | 2,
   };
 
   private transformState: {
@@ -117,6 +127,9 @@ export class App implements AppLike {
   private transformStartAngle = 0;
   private transformCorner: Vec2 = { x: 0, y: 0 };
   private penErase = false;
+  private spaceHeld = false;
+  private pointers = new Map<number, { x: number; y: number }>();
+  private lastPinchDist = 0;
 
   private gl: GLView;
   private tools = new Map<string, Tool>();
@@ -152,6 +165,8 @@ export class App implements AppLike {
   private statusSize!: HTMLSpanElement;
   private statusSel!: HTMLSpanElement;
   private statusMask!: HTMLSpanElement;
+  private statusTool!: HTMLSpanElement;
+  private statusLayer!: HTMLSpanElement;
   private layersPanel!: LayersPanel;
   private brushPanel!: BrushPanel;
   private colorPanel!: ColorPanel;
@@ -232,6 +247,10 @@ export class App implements AppLike {
 
     const statusbar = document.createElement("div");
     statusbar.className = "statusbar";
+    this.statusTool = document.createElement("span");
+    this.statusTool.className = "status-tool";
+    this.statusLayer = document.createElement("span");
+    this.statusLayer.className = "status-layer";
     const sp1 = document.createElement("span");
     sp1.append(document.createTextNode(t("status.size") + ": "));
     this.statusSize = document.createElement("span");
@@ -254,7 +273,7 @@ export class App implements AppLike {
     this.statusMask.className = "status-sel";
     this.statusMask.textContent = "";
     sp5.appendChild(this.statusMask);
-    statusbar.append(sp1, sp2, sp3, sp4, sp5);
+    statusbar.append(this.statusTool, this.statusLayer, sp1, sp2, sp3, sp4, sp5);
     center.appendChild(statusbar);
 
     this.right = document.createElement("div");
@@ -300,6 +319,7 @@ export class App implements AppLike {
     void new ApiPanel(apiBox, this);
 
     this.overlayCanvas.style.cursor = this.activeTool.cursor;
+    this.statusTool.textContent = tl(`tool.${this.activeTool.id}`);
     this.refreshMaskStatus();
   }
 
@@ -390,6 +410,7 @@ export class App implements AppLike {
 
   refreshLayers(): void {
     this.layersPanel?.render();
+    this.statusLayer.textContent = `◈ ${this.engine.layerName(this.state.activeLayer) || "#" + this.state.activeLayer}`;
   }
 
   refreshHistory(): void {
@@ -495,7 +516,8 @@ export class App implements AppLike {
     } else {
       this.engine.brushEnd();
     }
-    const changed = this.engine.historyCommit(label ?? (this.state.maskEditing ? t("mask.edit") : t("tool.brush")));
+    const lb = tl(label ?? (this.state.maskEditing ? "mask.edit" : "tool.brush"));
+    const changed = this.engine.historyCommit(lb);
     if (changed) {
       this.dirty = true;
       this.layerGen++;
@@ -568,6 +590,31 @@ export class App implements AppLike {
     });
   }
 
+  shapeKind(): 0 | 1 | 2 {
+    return this.state.shapeKind;
+  }
+
+  shapeApply(kind: 0 | 1 | 2, a: Vec2, b: Vec2, fill: boolean): void {
+    const [r, g, bb] = hexToRgb(this.state.fg);
+    this.commitLayer(tl("tool.shape"), () =>
+      this.engine.shape(
+        this.state.activeLayer,
+        kind,
+        a.x,
+        a.y,
+        b.x,
+        b.y,
+        this.state.brushSize,
+        this.state.brushHardness,
+        this.state.brushOpacity,
+        packColor(r, g, bb),
+        !fill,
+        packColor(r, g, bb),
+        fill,
+      ),
+    );
+  }
+
   applySelShape(kind: 0 | 1, a: Vec2, b: Vec2, mode: number): void {
     this.engine.selShape(kind, a.x, a.y, b.x, b.y, mode);
     this.refreshSelection();
@@ -607,6 +654,7 @@ export class App implements AppLike {
     this.activeTool = tool;
     this.activeTool.onActivate();
     this.overlayCanvas.style.cursor = tool.cursor;
+    this.statusTool.textContent = tl(`tool.${id}`);
     this.toolrail.querySelectorAll(".tool-btn").forEach((b) => {
       const el = b as HTMLElement;
       el.classList.toggle("active", el.textContent === (TOOL_GLYPHS[id] ?? "?") && el.title === t(`tool.${id}`));
@@ -1423,7 +1471,7 @@ export class App implements AppLike {
       ["tool.rectSel", "M"], ["tool.ellipseSel", "O"], ["tool.lasso", "L"],
       ["tool.wand", "W"], ["tool.text", "T"], ["tool.move", "V"],
       ["tool.bucket", "G"], ["tool.gradient", "Q"], ["tool.crop", "C"],
-      ["tool.hand", "H"], ["tool.zoom", "Z"],
+      ["tool.hand", "H"], ["tool.zoom", "Z"], ["tool.shape", "U"],
       ["edit.undo", "Ctrl+Z"], ["edit.redo", "Ctrl+Y"],
       ["edit.cut", "Ctrl+X"], ["edit.copy", "Ctrl+C"], ["edit.paste", "Ctrl+V"],
       ["edit.freeTransform", "Ctrl+T"], ["edit.clearSel", "Delete"],
@@ -1991,12 +2039,37 @@ export class App implements AppLike {
   private bindInput(): void {
     this.overlayCanvas.addEventListener("pointerdown", (e) => {
       this.overlayCanvas.setPointerCapture(e.pointerId);
-      // 笔/触摸：阻止浏览器默认手势与合成鼠标事件
       if (e.pointerType !== "mouse") e.preventDefault();
       const p = this.posFromEvent(e);
       this.lastMouseDoc = p.doc;
-      // 数位笔笔尾橡皮（button 5）
       this.penErase = e.button === 5;
+      // 双指缩放追踪
+      this.pointers.set(e.pointerId, { x: p.screen.x, y: p.screen.y });
+      if (this.pointers.size === 2) {
+        const [a, b] = [...this.pointers.values()];
+        this.lastPinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        return;
+      }
+      // 空格 = 临时抓手
+      if (this.spaceHeld && e.button === 0) {
+        this.panState = { last: p.screen };
+        e.preventDefault();
+        return;
+      }
+      // 画笔/橡皮时 Alt = 临时吸管
+      if (
+        e.altKey &&
+        e.button === 0 &&
+        (this.activeTool.id === "brush" || this.activeTool.id === "eraser")
+      ) {
+        const c = this.sampleColorAt(p.doc.x, p.doc.y);
+        if (c) {
+          this.state.fg =
+            "#" + c.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+          this.refreshBrushUI();
+        }
+        return;
+      }
       if (this.transformState) {
         this.handleTransformDown(p.doc, e);
         return;
@@ -2009,7 +2082,6 @@ export class App implements AppLike {
       this.activeTool.onPointerDown(e, p.doc, p.screen);
     });
     this.overlayCanvas.addEventListener("pointermove", (e) => {
-      // 合并笔事件：数位板高频采样逐点处理，笔迹更平滑
       const coalesced =
         typeof e.getCoalescedEvents === "function" && e.getCoalescedEvents().length > 0
           ? e.getCoalescedEvents()
@@ -2017,6 +2089,20 @@ export class App implements AppLike {
       for (const ce of coalesced) {
         const p = this.posFromEvent(ce);
         this.lastMouseDoc = p.doc;
+        // 双指缩放
+        if (this.pointers.has(ce.pointerId) && this.pointers.size === 2) {
+          this.pointers.set(ce.pointerId, { x: p.screen.x, y: p.screen.y });
+          const [a, b] = [...this.pointers.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          if (this.lastPinchDist > 0 && d > 0) {
+            const mx = (a.x + b.x) / 2;
+            const my = (a.y + b.y) / 2;
+            this.viewport.zoomAt(mx, my, d / this.lastPinchDist);
+            this.viewport.clampPan();
+          }
+          this.lastPinchDist = d;
+          continue;
+        }
         if (this.transformState) {
           this.handleTransformMove(p.doc, ce.shiftKey);
           continue;
@@ -2033,6 +2119,11 @@ export class App implements AppLike {
     const endPointer = (e: PointerEvent) => {
       const p = this.posFromEvent(e);
       this.penErase = false;
+      if (this.pointers.has(e.pointerId)) {
+        this.pointers.delete(e.pointerId);
+        if (this.pointers.size < 2) this.lastPinchDist = 0;
+        return;
+      }
       if (this.transformState) {
         this.handleTransformUp();
         return;
@@ -2075,6 +2166,15 @@ export class App implements AppLike {
       if (this.activeTool.onKeyDown(e)) return;
       const k = e.key.toLowerCase();
       const ctrl = e.ctrlKey || e.metaKey;
+      // 空格 = 临时抓手
+      if (e.code === "Space" && !ctrl && !e.altKey) {
+        if (!this.spaceHeld) {
+          this.spaceHeld = true;
+          this.overlayCanvas.style.cursor = "grab";
+        }
+        e.preventDefault();
+        return;
+      }
       if (k === "f1" || (!ctrl && k === "?")) {
         e.preventDefault();
         this.showShortcutHelp();
@@ -2188,7 +2288,24 @@ export class App implements AppLike {
       }
       const toolId = SHORTCUT_TOOLS[k];
       if (toolId && !ctrl && !e.altKey) {
+        if (toolId === "shape" && this.activeTool.id === "shape") {
+          // 再次按 U：切换形状类型
+          const order: (0 | 1 | 2)[] = [1, 2, 0];
+          const cur = order.indexOf(this.state.shapeKind);
+          this.state.shapeKind = order[(cur + 1) % order.length];
+          const names = ["shape.line", "shape.rect", "shape.ellipse"];
+          this.toast(tl("tool.shape") + "： " + t(names[this.state.shapeKind]));
+          return;
+        }
         this.setTool(toolId);
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "Space") {
+        this.spaceHeld = false;
+        if (!this.transformState) {
+          this.overlayCanvas.style.cursor = this.activeTool.cursor;
+        }
       }
     });
   }

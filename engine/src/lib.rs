@@ -12,6 +12,7 @@ pub mod layer;
 pub mod mask;
 pub mod raster;
 pub mod selection;
+pub mod shape;
 pub mod transform;
 pub mod types;
 

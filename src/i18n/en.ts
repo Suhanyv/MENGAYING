@@ -62,6 +62,10 @@ export default {
   "tool.bucket": "Paint Bucket (G)",
   "tool.gradient": "Gradient (Q)",
   "tool.crop": "Crop (C)",
+  "tool.shape": "Shape (U)",
+  "shape.line": "Line",
+  "shape.rect": "Rectangle",
+  "shape.ellipse": "Ellipse",
   "tool.hand": "Hand (H)",
   "tool.zoom": "Zoom (Z)",
 
@@ -72,6 +76,7 @@ export default {
   "panel.api": "Extensions",
 
   "layers.add": "New Layer",
+  "layers.rename": "Rename",
   "layers.delete": "Delete Layer",
   "layers.duplicate": "Duplicate Layer",
   "layers.up": "Move Up",

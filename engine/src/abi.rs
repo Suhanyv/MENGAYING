@@ -22,6 +22,7 @@ use crate::layer::TextMeta;
 use crate::mask::Mask;
 use crate::raster::Raster;
 use crate::selection::{self, SelMode};
+use crate::shape;
 use crate::transform;
 use crate::types::{BlendMode, Rgba};
 use crate::Engine;
@@ -1350,6 +1351,58 @@ pub extern "C" fn mya_load_project(e: u32, ptr: u32, len: u32) -> u32 {
 pub extern "C" fn mya_engine_size(e: u32) -> u32 {
     with_engine(e, |eng| {
         eng.doc.layers.iter().map(|l| l.raster.px.len() as u64).sum::<u64>() as u32
+    })
+    .unwrap_or(0)
+}
+
+// ================= 形状 =================
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn mya_shape(
+    e: u32,
+    idx: u32,
+    kind: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    size: f32,
+    hardness: f32,
+    opacity: f32,
+    stroke_color: u32,
+    stroke_on: u32,
+    fill_color: u32,
+    fill_on: u32,
+) -> u32 {
+    with_engine(e, |eng| {
+        bump(eng);
+        let m = if eng.doc.sel_active {
+            Some(eng.doc.selection.clone())
+        } else {
+            None
+        };
+        if let Some(l) = eng.doc.layers.get_mut(idx as usize) {
+            shape::draw_shape(
+                &mut l.raster,
+                m.as_ref(),
+                kind,
+                x0,
+                y0,
+                x1,
+                y1,
+                size,
+                hardness,
+                opacity,
+                Rgba::from_u32(stroke_color),
+                stroke_on != 0,
+                Rgba::from_u32(fill_color),
+                fill_on != 0,
+            );
+            1
+        } else {
+            0
+        }
     })
     .unwrap_or(0)
 }

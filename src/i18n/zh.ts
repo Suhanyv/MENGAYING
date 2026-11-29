@@ -62,6 +62,10 @@ export default {
   "tool.bucket": "油漆桶 (G)",
   "tool.gradient": "渐变 (Q)",
   "tool.crop": "裁剪 (C)",
+  "tool.shape": "形状 (U)",
+  "shape.line": "直线",
+  "shape.rect": "矩形",
+  "shape.ellipse": "椭圆",
   "tool.hand": "抓手 (H)",
   "tool.zoom": "缩放 (Z)",
 
@@ -72,6 +76,7 @@ export default {
   "panel.api": "扩展",
 
   "layers.add": "新建图层",
+  "layers.rename": "重命名",
   "layers.delete": "删除图层",
   "layers.duplicate": "复制图层",
   "layers.up": "上移",

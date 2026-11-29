@@ -128,6 +128,11 @@ export interface WasmExports {
   mya_clip_copy(e: number, idx: number): number;
   mya_clip_paste(e: number, namePtr: number, nameLen: number): number;
   mya_clip_has(e: number): number;
+  mya_shape(
+    e: number, idx: number, kind: number, x0: number, y0: number, x1: number, y1: number,
+    size: number, hardness: number, opacity: number,
+    strokeColor: number, strokeOn: number, fillColor: number, fillOn: number,
+  ): number;
 }
 
 export function packColor(r: number, g: number, b: number, a = 255): number {
@@ -648,6 +653,29 @@ export class Engine {
 
   clipHas(): boolean {
     return this.ex.mya_clip_has(this.id) === 1;
+  }
+
+  // ---------- 形状 ----------
+
+  shape(
+    idx: number,
+    kind: 0 | 1 | 2,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    size: number,
+    hardness: number,
+    opacity: number,
+    strokeColor: number,
+    strokeOn: boolean,
+    fillColor: number,
+    fillOn: boolean,
+  ): void {
+    this.ex.mya_shape(
+      this.id, idx, kind, x0, y0, x1, y1, size, hardness, opacity,
+      strokeColor, strokeOn ? 1 : 0, fillColor, fillOn ? 1 : 0,
+    );
   }
 
   // ---------- 历史 ----------

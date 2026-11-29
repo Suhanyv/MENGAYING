@@ -236,6 +236,15 @@ input[type="range"] {
   font-weight: 600;
 }
 
+.status-tool {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.status-layer {
+  color: var(--muted);
+}
+
 .right {
   flex: none;
   width: 272px;

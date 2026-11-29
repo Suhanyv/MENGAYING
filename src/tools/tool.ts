@@ -28,6 +28,8 @@ export interface AppLike {
   bucketFillAt(x: number, y: number, contiguous: boolean): void;
   gradientApply(a: Vec2, b: Vec2, radial: boolean): void;
   cropTo(a: Vec2, b: Vec2): void;
+  shapeKind(): 0 | 1 | 2;
+  shapeApply(kind: 0 | 1 | 2, a: Vec2, b: Vec2, fill: boolean): void;
   commit(label: string, fn: () => void): void;
   commitLayer(label: string, fn: () => void): void;
   refreshSelection(): void;
