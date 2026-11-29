@@ -171,13 +171,9 @@ pub fn install() {
         if ok == 0 {
             INSTALLED.store(0, Ordering::Relaxed);
         } else {
-            // 主动注册指针输入目标（覆盖触控笔/触控板，确保 WM_POINTER 送达）
-            // RegisterPointerInputTarget(hwnd, pointerType) -> BOOL
-            type R = unsafe extern "system" fn(HWND, u32) -> i32;
-            let reg: R = std::mem::transmute(dll_addr("user32.dll", b"RegisterPointerInputTarget"));
-            if reg as usize != 0 {
-                let _ = reg(hwnd, 0x0001); // PT_POINTER = 1（所有指针类型）
-            }
+            // 注意：不要调用 RegisterPointerInputTarget——它会把鼠标输入也转成
+            // WM_POINTER（界面库不认），导致鼠标/笔在窗口内"停摆"。
+            // 笔类 WM_POINTER 在 PMv2 感知窗口上会自动送达，无需注册。
             // WinTab 协议回退（国产数位板驱动）
             crate::wintab::install(hwnd);
         }
