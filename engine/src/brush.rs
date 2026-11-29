@@ -264,8 +264,7 @@ pub struct StrokeSession {
 }
 
 impl StrokeSession {
-    pub fn begin(params: BrushParams, pt: BrushPoint, image: Option<(u32, u32, Vec<u8>)>) -> Self {
-        let radius = (params.size * 0.5).max(0.5);
+    pub fn begin(params: BrushParams, pt: BrushPoint, image: Option<(u32, u32, Vec<u8>)>) -> Self {        let radius = (params.size * 0.5).max(0.5);
         let max_step = if params.tip == 4 {
             if let Some((w, h, _)) = &image {
                 (*w.max(h)) as f32 * 0.3
@@ -380,8 +379,7 @@ impl StrokeSession {
     }
 
     /// 沿已生成的平滑路径点等距盖章（保持跨批次间距连续）
-    fn feed(&mut self, raster: &mut Raster, mask: Option<&Mask>, pts: &[BrushPoint]) {
-        for &pt in pts {
+    fn feed(&mut self, raster: &mut Raster, mask: Option<&Mask>, pts: &[BrushPoint]) {        for &pt in pts {
             if let Some(last) = self.last_emitted {
                 let dx = pt.x - last.x;
                 let dy = pt.y - last.y;
@@ -466,8 +464,12 @@ impl StrokeSession {
     }
 
     /// 结束笔迹：收尾（最后中点 → 最后原始点），单点则补盖章
-    pub fn finish(&mut self, raster: &mut Raster, mask: Option<&Mask>) {
-        if let (Some(lm), Some(t)) = (self.last_mid, self.prev) {
+    /// 引擎已发出的最后一点（前端跟手墨线锚点用）
+    pub fn last_point(&self) -> Option<BrushPoint> {
+        self.last_emitted
+    }
+
+    pub fn finish(&mut self, raster: &mut Raster, mask: Option<&Mask>) {        if let (Some(lm), Some(t)) = (self.last_mid, self.prev) {
             self.feed(raster, mask, &[lm, t]);
         } else if let Some(f) = self.first {
             self.feed(raster, mask, &[f]);

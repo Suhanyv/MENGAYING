@@ -811,9 +811,15 @@ impl App {
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
                 self.stroke_end();
             }
-            // 即时墨线：上一采样点 → 当前指针（视觉零滞后，引擎随后追上）
+            // 即时墨线：引擎已发出的最后一点 → 当前笔尖（精确覆盖平滑缺口，视觉零滞后）
             if self.drawing {
-                if let (Some(prev), Some(p)) = (self.ink_last, hover) {
+                let emitted = self
+                    .session
+                    .as_ref()
+                    .and_then(|(_, s)| s.last_point())
+                    .map(|bp| egui::pos2(bp.x, bp.y));
+                let prev = emitted.or(self.ink_last);
+                if let (Some(prev), Some(p)) = (prev, hover) {
                     if prev != p {
                         let a = self.view.doc_to_screen(prev);
                         let b = self.view.doc_to_screen(p);
