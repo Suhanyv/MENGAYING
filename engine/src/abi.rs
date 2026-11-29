@@ -717,6 +717,7 @@ pub extern "C" fn mya_brush_stroke(
     erase: u32,
     pressure_size: u32,
     pressure_opacity: u32,
+    pressure_curve: u32,
 ) -> u32 {
     with_engine(e, |eng| {
         let pts = unsafe { f32_at(pts_ptr, pts_count * 5) };
@@ -741,6 +742,7 @@ pub extern "C" fn mya_brush_stroke(
             erase: erase != 0,
             pressure_size: pressure_size != 0,
             pressure_opacity: pressure_opacity != 0,
+            pressure_curve: pressure_curve as u8,
         };
         let mask = if eng.doc.sel_active {
             Some(&eng.doc.selection)
@@ -771,6 +773,7 @@ pub extern "C" fn mya_brush_begin(
     erase: u32,
     pressure_size: u32,
     pressure_opacity: u32,
+    pressure_curve: u32,
 ) -> u32 {
     with_engine(e, |eng| {
         let pts = unsafe { f32_at(pts_ptr, pts_count * 5) };
@@ -785,6 +788,7 @@ pub extern "C" fn mya_brush_begin(
             erase: erase != 0,
             pressure_size: pressure_size != 0,
             pressure_opacity: pressure_opacity != 0,
+            pressure_curve: pressure_curve as u8,
         };
         let first = BrushPoint {
             x: pts[0],
@@ -1895,6 +1899,7 @@ pub extern "C" fn mya_mask_begin(
             erase: false,
             pressure_size: false,
             pressure_opacity: true,
+            pressure_curve: 0,
         };
         let mut sess = brush::StrokeSession::begin(p, v[0]);
         let rest: Vec<BrushPoint> = v.into_iter().skip(1).collect();

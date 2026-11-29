@@ -53,7 +53,7 @@ const pts = new Float32Array([10, 10, 1, 0, 0, 20, 12, 1, 30, 0, 30, 10, 1, -30,
 const ptsBuf = alloc(new Uint8Array(pts.buffer));
 const red = (255 << 24) | (0 << 16) | (0 << 8) | 255;
 const green = (0 << 24) | (255 << 16) | (0 << 8) | 255;
-check("mya_brush_stroke", ex.mya_brush_stroke(e, idx, ptsBuf[0], 3, 8, 1.0, 1.0, red, 0, 1, 1) === 1);
+check("mya_brush_stroke", ex.mya_brush_stroke(e, idx, ptsBuf[0], 3, 8, 1.0, 1.0, red, 0, 1, 1, 0) === 1);
 {
   ex.mya_composite(e, slot);
   const { len, ptr } = readOut(slot);
@@ -86,7 +86,7 @@ check("mya_filter_hsl", ex.mya_filter_hsl(e, idx, 30, 20, 0) === 1);
 
 // 6. 历史
 ex.mya_history_begin(e);
-ex.mya_brush_stroke(e, idx, ptsBuf[0], 3, 8, 1, 1, red, 0, 1, 1);
+ex.mya_brush_stroke(e, idx, ptsBuf[0], 3, 8, 1, 1, red, 0, 1, 1, 0);
 const lbl = alloc(enc.encode("笔画"));
 check("mya_history_commit", ex.mya_history_commit(e, lbl[0], lbl[1]) === 1);
 check("mya_history_can_undo", ex.mya_history_can_undo(e) === 1);
@@ -213,7 +213,7 @@ check("mya_shape(直线)", ex.mya_shape(e, 1, 0, 0, 0, 47, 47, 4, 1, 1, green, 1
   // 恢复后作画（点格式：x, y, pressure, tiltX, tiltY）
   const sp = new Float32Array([10, 10, 1, 0, 0, 20, 20, 1, 45, 45]);
   const sbuf = alloc(new Uint8Array(sp.buffer));
-  check("恢复后 brush_begin", ex.mya_brush_begin(e4, 0, sbuf[0], 2, 10, 1, 1, green, 0, 1, 1) === 1);
+  check("恢复后 brush_begin", ex.mya_brush_begin(e4, 0, sbuf[0], 2, 10, 1, 1, green, 0, 1, 1, 0) === 1);
   check("恢复后 brush_append", ex.mya_brush_append(e4, sbuf[0], 2) === 1);
   check("恢复后 brush_end", ex.mya_brush_end(e4) === 1);
   ex.mya_composite(e4, slot);
@@ -231,7 +231,7 @@ check("mya_shape(直线)", ex.mya_shape(e, 1, 0, 0, 0, 47, 47, 4, 1, 1, green, 1
   }
   // 恢复后再撤销重做
   ex.mya_history_begin(e4);
-  ex.mya_brush_stroke(e4, 0, sbuf[0], 2, 10, 1, 1, red, 0, 1, 1);
+  ex.mya_brush_stroke(e4, 0, sbuf[0], 2, 10, 1, 1, red, 0, 1, 1, 0);
   const l2 = alloc(enc.encode("重开"));
   check("恢复后历史提交", ex.mya_history_commit(e4, l2[0], l2[1]) === 1);
   check("恢复后撤销", ex.mya_history_undo(e4) === 1);

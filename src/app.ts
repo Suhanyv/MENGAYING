@@ -31,6 +31,7 @@ import { MenuBar, type MenuDef, type MenuEntry } from "./ui/menubar";
 import { showModal, confirm, type Field } from "./ui/modal";
 import { showContextMenu, type CtxRow } from "./ui/contextmenu";
 import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
+import { NavigatorPanel } from "./ui/navigator";
 import { ApiPanel } from "./api/panel";
 import { t, setLang, type Lang } from "./i18n";
 import { isTauri, b64ToBytes, bytesToB64, clipboardWriteImage, clipboardReadImage } from "./util";
@@ -112,6 +113,7 @@ export class App implements AppLike {
     shapeKind: 1 as 0 | 1 | 2,
     brushPressureSize: true,
     brushPressureOpacity: true,
+    brushPressureCurve: 0 as 0 | 1 | 2,
   };
 
   private transformState: {
@@ -175,6 +177,8 @@ export class App implements AppLike {
   private brushPanel!: BrushPanel;
   private colorPanel!: ColorPanel;
   private historyPanel!: HistoryPanel;
+  private navPanel!: NavigatorPanel;
+  private navThumb: HTMLCanvasElement | null = null;
 
   constructor(private root: HTMLElement, private ex: WasmExports) {
     this.engine = createEngine(ex, 1920, 1080, 0)!;
@@ -316,11 +320,14 @@ export class App implements AppLike {
     const layersBox = mk();
     const historyBox = mk();
     const apiBox = mk();
+    const navBox = mk();
+    this.navPanel = new NavigatorPanel(navBox, this);
     this.colorPanel = new ColorPanel(colorBox, this);
     this.brushPanel = new BrushPanel(brushBox, this);
     this.layersPanel = new LayersPanel(layersBox, this);
     this.historyPanel = new HistoryPanel(historyBox, this);
     void new ApiPanel(apiBox, this);
+    this.right.insertBefore(navBox, colorBox);
 
     this.overlayCanvas.style.cursor = this.activeTool.cursor;
     this.statusTool.textContent = tl(`tool.${this.activeTool.id}`);
@@ -367,6 +374,7 @@ export class App implements AppLike {
       } else {
         this.activeTool.drawPreview(this.overlay.ctx);
       }
+      this.navPanel?.render();
       this.statusZoom.textContent = Math.round(this.viewport.scale * 100) + "%";
       this.statusPos.textContent = `${Math.round(this.lastMouseDoc.x)}, ${Math.round(this.lastMouseDoc.y)}`;
       this.raf = requestAnimationFrame(loop);
@@ -397,8 +405,28 @@ export class App implements AppLike {
     this.compositeW = this.docW;
     this.compositeH = this.docH;
     this.gl.upload(this.compositeBuf, this.docW, this.docH);
+    this.buildNavThumb();
     this.refreshSelection();
     this.refreshPanels();
+  }
+
+  /** 导航器缩略图（仅在刷新时重建） */
+  private buildNavThumb(): void {
+    try {
+      if (!this.compositeBuf.length) return;
+      const c = document.createElement("canvas");
+      c.width = this.docW;
+      c.height = this.docH;
+      c.getContext("2d")!.putImageData(
+        new ImageData(new Uint8ClampedArray(this.compositeBuf), this.docW, this.docH),
+        0,
+        0,
+      );
+      this.navThumb = c;
+      this.navPanel?.setThumb(c);
+    } catch {
+      // 忽略
+    }
   }
 
   /** 标记合成脏（拖动等高频场景，帧循环节流上传） */
@@ -482,6 +510,7 @@ export class App implements AppLike {
         erase: false,
         pressureSize: this.state.brushPressureSize,
         pressureOpacity: this.state.brushPressureOpacity,
+        pressureCurve: this.state.brushPressureCurve,
       };
     }
     return {
@@ -492,6 +521,7 @@ export class App implements AppLike {
       erase: isErase,
       pressureSize: this.state.brushPressureSize,
       pressureOpacity: this.state.brushPressureOpacity,
+      pressureCurve: this.state.brushPressureCurve,
     };
   }
 

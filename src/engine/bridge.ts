@@ -44,12 +44,12 @@ export interface WasmExports {
   mya_brush_stroke(
     e: number, idx: number, ptsPtr: number, ptsCount: number,
     size: number, hardness: number, opacity: number, color: number, erase: number,
-    pressureSize: number, pressureOpacity: number,
+    pressureSize: number, pressureOpacity: number, pressureCurve: number,
   ): number;
   mya_brush_begin(
     e: number, idx: number, ptsPtr: number, ptsCount: number,
     size: number, hardness: number, opacity: number, color: number, erase: number,
-    pressureSize: number, pressureOpacity: number,
+    pressureSize: number, pressureOpacity: number, pressureCurve: number,
   ): number;
   mya_brush_append(e: number, ptsPtr: number, ptsCount: number): number;
   mya_brush_end(e: number): number;
@@ -177,6 +177,7 @@ export interface BrushParams {
   erase: boolean;
   pressureSize: boolean;
   pressureOpacity: boolean;
+  pressureCurve: number;
 }
 
 export interface TextMetaJS {
@@ -432,7 +433,7 @@ export class Engine {
     const b = this.packPoints(pts);
     this.ex.mya_brush_stroke(
       this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.color, p.erase ? 1 : 0,
-      p.pressureSize ? 1 : 0, p.pressureOpacity ? 1 : 0,
+      p.pressureSize ? 1 : 0, p.pressureOpacity ? 1 : 0, p.pressureCurve ?? 0,
     );
     this.freeBytes(b.ptr, b.len);
   }
@@ -467,7 +468,7 @@ export class Engine {
     const b = this.packPoints(pts);
     this.ex.mya_brush_begin(
       this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.color, p.erase ? 1 : 0,
-      p.pressureSize ? 1 : 0, p.pressureOpacity ? 1 : 0,
+      p.pressureSize ? 1 : 0, p.pressureOpacity ? 1 : 0, p.pressureCurve ?? 0,
     );
   }
 

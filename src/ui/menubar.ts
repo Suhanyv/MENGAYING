@@ -23,6 +23,10 @@ export class MenuBar {
   private build(): void {
     this.root.innerHTML = "";
     this.root.className = "menubar";
+    const badge = document.createElement("span");
+    badge.className = "logo-badge";
+    badge.textContent = "M";
+    this.root.appendChild(badge);
     const appTitle = document.createElement("span");
     appTitle.className = "menubar-appname";
     appTitle.textContent = "MENGAYING";

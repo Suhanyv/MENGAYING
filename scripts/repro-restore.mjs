@@ -48,7 +48,7 @@ const pts = new Float32Array([100, 100, 1, 0, 0, 120, 110, 1, 25, 10, 150, 130, 
 const pbuf = alloc(new Uint8Array(pts.buffer));
 const red = (255 << 24) | (0 << 16) | (0 << 8) | 255;
 call("brush_begin", () => {
-  if (ex.mya_brush_begin(e, 0, pbuf[0], 3, 24, 0.8, 1.0, red, 0, 1, 1) !== 1) throw new Error("brush_begin failed");
+  if (ex.mya_brush_begin(e, 0, pbuf[0], 3, 24, 0.8, 1.0, red, 0, 1, 1, 0) !== 1) throw new Error("brush_begin failed");
 });
 call("composite(笔画中)", () => ex.mya_composite(e, slot));
 call("brush_append", () => ex.mya_brush_append(e, pbuf[0], 3));

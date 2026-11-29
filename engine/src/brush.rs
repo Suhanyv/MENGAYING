@@ -25,6 +25,8 @@ pub struct BrushParams {
     pub pressure_size: bool,
     /// 压力 → 不透明度
     pub pressure_opacity: bool,
+    /// 压感曲线：0 线性 1 柔和（低压力更灵敏） 2 强烈（高压力更灵敏）
+    pub pressure_curve: u8,
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -177,6 +179,12 @@ impl StrokeSession {
         tilt_y: f32,
     ) {
         let pr = pressure.clamp(0.02, 1.0);
+        // 压感曲线
+        let pr = match self.params.pressure_curve {
+            1 => pr.sqrt(),
+            2 => pr * pr,
+            _ => pr,
+        };
         let radius = if self.params.pressure_size {
             self.radius * (0.25 + 0.75 * pr)
         } else {

@@ -1,16 +1,18 @@
 /* MENGAYING — PS 风格深色主题 */
 
 :root {
-  --bg: #1b1c21;
-  --bg-panel: #232429;
-  --bg-hover: #2d2e35;
-  --bg-active: #3a3c46;
-  --border: #34353d;
-  --text: #e8e9ed;
-  --muted: #9a9ca8;
-  --accent: #3b82f6;
-  --accent-soft: rgba(59, 130, 246, 0.25);
-  --danger: #ef4444;
+  --bg: #17181d;
+  --bg-panel: #1e2026;
+  --bg-hover: #272a32;
+  --bg-active: #32353f;
+  --border: #2e313a;
+  --text: #eceef4;
+  --muted: #9ba0ad;
+  --accent: #7a6cf0;
+  --accent-2: #f062a8;
+  --accent-soft: rgba(122, 108, 240, 0.22);
+  --grad: linear-gradient(120deg, #5a8df0 0%, #7a6cf0 50%, #f062a8 100%);
+  --danger: #ff5a6e;
 }
 
 * {
@@ -89,10 +91,28 @@ input[type="range"] {
   padding: 0 8px;
 }
 
+.logo-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--grad);
+  color: #fff;
+  font-weight: 800;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 7px;
+  box-shadow: 0 2px 8px rgba(122, 108, 240, 0.4);
+}
+
 .menubar-appname {
   font-weight: 700;
-  letter-spacing: 0.5px;
-  color: var(--accent);
+  letter-spacing: 1px;
+  background: var(--grad);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
   margin-right: 14px;
   font-size: 12px;
 }
@@ -131,7 +151,7 @@ input[type="range"] {
 }
 
 .menu-item:hover {
-  background: var(--accent);
+  background: var(--grad);
   color: #fff;
 }
 
@@ -173,7 +193,7 @@ input[type="range"] {
 .tool-btn {
   width: 34px;
   height: 34px;
-  border-radius: 4px;
+  border-radius: 9px;
   font-weight: 600;
   font-size: 13px;
   color: var(--muted);
@@ -185,9 +205,9 @@ input[type="range"] {
 }
 
 .tool-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  outline: 1px solid var(--accent);
+  background: var(--grad);
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(122, 108, 240, 0.45);
 }
 
 .center {
@@ -264,9 +284,12 @@ input[type="range"] {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 1px;
-  color: var(--muted);
-  padding: 8px 10px 4px;
+  color: var(--text);
+  padding: 8px 10px 6px;
   text-transform: uppercase;
+  border-bottom: 2px solid transparent;
+  border-image: var(--grad) 1;
+  margin-bottom: 2px;
 }
 
 .panel-btns {
@@ -287,6 +310,7 @@ input[type="range"] {
 
 .icon-btn:hover {
   background: var(--bg-active);
+  background-image: linear-gradient(120deg, rgba(90, 141, 240, 0.16), rgba(240, 98, 168, 0.16));
 }
 
 .icon-btn:disabled {
@@ -328,8 +352,8 @@ input[type="range"] {
 }
 
 .layer-row.active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+  background: linear-gradient(90deg, rgba(122, 108, 240, 0.28), rgba(240, 98, 168, 0.1));
+  border-color: rgba(122, 108, 240, 0.6);
 }
 
 .layer-row.dragging {
@@ -686,12 +710,12 @@ input[type="range"] {
 }
 
 .modal-buttons button.primary {
-  background: var(--accent);
+  background: var(--grad);
   color: #fff;
 }
 
 .modal-buttons button.primary:hover {
-  background: #2f6fd6;
+  filter: brightness(1.1);
 }
 
 /* ---------- 文本编辑器 ---------- */
@@ -730,8 +754,55 @@ input[type="range"] {
 }
 
 .text-editor button.primary {
-  background: var(--accent);
+  background: var(--grad);
   color: #fff;
+}
+
+/* 颜色预设色板 */
+.swatch-row {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 5px;
+  padding: 4px 10px 8px;
+}
+
+.preset-chip {
+  height: 20px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: transform 0.08s;
+}
+
+.preset-chip:hover {
+  transform: scale(1.12);
+}
+
+/* 导航器 */
+.nav-canvas {
+  display: block;
+  margin: 4px auto 8px;
+  width: 200px;
+  height: 120px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: crosshair;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+/* 滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #5a8df0, #f062a8);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 /* ---------- 右键菜单 ---------- */
@@ -761,7 +832,7 @@ input[type="range"] {
 }
 
 .ctx-item:hover:not(:disabled) {
-  background: var(--accent);
+  background: var(--grad);
   color: #fff;
 }
 

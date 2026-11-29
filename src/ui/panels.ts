@@ -300,6 +300,7 @@ export class BrushPanel {
   private opacityVal!: HTMLElement;
   private swatch!: HTMLElement;
   private pressureSel!: HTMLSelectElement;
+  private curveSel!: HTMLSelectElement;
 
   constructor(private rootEl: HTMLElement, private app: App) {
     this.build();
@@ -373,6 +374,29 @@ export class BrushPanel {
     });
     pRow.appendChild(this.pressureSel);
     this.rootEl.appendChild(pRow);
+
+    // 压感曲线
+    const cRow = h("div", "brush-row");
+    cRow.append(h("span", "brush-label", t("brush.curve")));
+    const curveSel = document.createElement("select");
+    const curveOpts: [string, string][] = [
+      ["linear", "curve.linear"],
+      ["soft", "curve.soft"],
+      ["hard", "curve.hard"],
+    ];
+    for (const [v, key] of curveOpts) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = t(key);
+      curveSel.appendChild(o);
+    }
+    curveSel.addEventListener("change", () => {
+      this.app.state.brushPressureCurve =
+        curveSel.value === "soft" ? 1 : curveSel.value === "hard" ? 2 : 0;
+    });
+    this.curveSel = curveSel;
+    cRow.appendChild(curveSel);
+    this.rootEl.appendChild(cRow);
   }
 
   render(): void {
@@ -391,6 +415,8 @@ export class BrushPanel {
       : s.brushPressureOpacity
         ? "opacity"
         : "off";
+    this.curveSel.value =
+      s.brushPressureCurve === 1 ? "soft" : s.brushPressureCurve === 2 ? "hard" : "linear";
   }
 }
 
@@ -504,6 +530,24 @@ export class ColorPanel {
       rgbRow.appendChild(inp);
     });
     this.rootEl.appendChild(rgbRow);
+
+    // 预设色板
+    const prRow = h("div", "swatch-row");
+    const presets = [
+      "#1e90ff", "#ff4757", "#2ed573", "#ffa502", "#a55eea", "#ff6b81",
+      "#70a1ff", "#7bed9f", "#eccc68", "#2f3542", "#ffffff", "#111111",
+    ];
+    for (const c of presets) {
+      const chip = h("div", "preset-chip");
+      chip.style.background = c;
+      chip.title = c;
+      chip.addEventListener("click", () => {
+        this.app.state.fg = c;
+        this.render();
+      });
+      prRow.appendChild(chip);
+    }
+    this.rootEl.appendChild(prRow);
 
     const dragging = { active: false };
     const setFromSV = (e: PointerEvent) => {
