@@ -182,7 +182,7 @@ impl App {
         let _ = loaded;
         cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        // 数位板笔输入（压力/倾斜）
+        // 数位板笔输入（压力/倾斜）：窗口子类化，懒安装（首帧由 sample() 触发）
         pen::install();
 
         let eng = Engine::new(1920, 1080, Rgba::WHITE);
