@@ -659,7 +659,7 @@ impl App {
 
     // ---------- 文档操作 ----------
 
-    /// 安装到本机：复制自身到 %LOCALAPPDATA%\MENGAYING 并创建桌面快捷方式
+    /// 安装到本机：选择目录 → 复制自身 → 创建桌面快捷方式
     fn install_self(&mut self) {
         let exe = match std::env::current_exe() {
             Ok(p) => p,
@@ -671,30 +671,37 @@ impl App {
         let base = std::env::var("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("C:\\"));
-        let dest_dir = base.join("MENGAYING");
+        let default_dir = base.join("MENGAYING");
+        // 让用户选择安装位置（默认 %LOCALAPPDATA%\MENGAYING）
+        let picked = rfd::FileDialog::new()
+            .set_title("选择安装位置")
+            .set_directory(&default_dir)
+            .pick_folder();
+        let Some(dest_dir) = picked else {
+            self.status = "已取消安装".to_owned();
+            return;
+        };
         let dest_exe = dest_dir.join("MENGAYING.exe");
         if let Err(e) = std::fs::create_dir_all(&dest_dir) {
             self.status = format!("创建目录失败: {e}");
             return;
         }
-        // 如果当前就在目标位置，跳过复制
-        let already = exe
-            .to_string_lossy()
-            .trim_end_matches("mengaying-native.exe")
-            .to_lowercase()
-            == dest_dir.to_string_lossy().to_lowercase() + "\\";
-        if !already {
+        // 当前就在目标位置则跳过复制
+        let same = exe
+            .parent()
+            .map(|p| p.to_string_lossy().to_lowercase() == dest_dir.to_string_lossy().to_lowercase())
+            .unwrap_or(false);
+        if !same {
             if let Err(e) = std::fs::copy(&exe, &dest_exe) {
                 self.status = format!("复制失败: {e}");
                 return;
             }
         }
         // 桌面快捷方式（调用系统 PowerShell，不落地任何脚本文件）
+        let target = dest_exe.display().to_string();
+        let workdir = dest_dir.display().to_string();
         let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\MENGAYING 原生版.lnk'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{},0'; $s.Description='MENGAYING 绘画软件'; $s.Save()",
-            dest_exe.display(),
-            dest_dir.display(),
-            dest_exe.display()
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\MENGAYING 原生版.lnk'); $s.TargetPath='{target}'; $s.WorkingDirectory='{workdir}'; $s.IconLocation='{target},0'; $s.Description='MENGAYING 绘画软件'; $s.Save()"
         );
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
