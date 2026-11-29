@@ -110,6 +110,8 @@ export class App implements AppLike {
     maskEditing: false,
     recentPaths: [] as string[],
     shapeKind: 1 as 0 | 1 | 2,
+    brushPressureSize: true,
+    brushPressureOpacity: true,
   };
 
   private transformState: {
@@ -475,6 +477,8 @@ export class App implements AppLike {
         opacity: this.state.brushOpacity,
         color: packColor(br, bg, bb),
         erase: false,
+        pressureSize: this.state.brushPressureSize,
+        pressureOpacity: this.state.brushPressureOpacity,
       };
     }
     return {
@@ -483,6 +487,8 @@ export class App implements AppLike {
       opacity: this.state.brushOpacity,
       color: packColor(r, g, b),
       erase: isErase,
+      pressureSize: this.state.brushPressureSize,
+      pressureOpacity: this.state.brushPressureOpacity,
     };
   }
 

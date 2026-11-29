@@ -42,13 +42,13 @@ call("load_project", () => {
 });
 console.log("  图层数: " + ex.mya_layer_count(e));
 
-// 2. 第一笔（模拟前端流程）
+// 2. 第一笔（模拟前端流程，点格式：x, y, pressure, tiltX, tiltY）
 call("history_begin_layer(0)", () => ex.mya_history_begin_layer(e, 0));
-const pts = new Float32Array([100, 100, 1, 120, 110, 1, 150, 130, 1]);
+const pts = new Float32Array([100, 100, 1, 0, 0, 120, 110, 1, 25, 10, 150, 130, 1, -25, -10]);
 const pbuf = alloc(new Uint8Array(pts.buffer));
 const red = (255 << 24) | (0 << 16) | (0 << 8) | 255;
 call("brush_begin", () => {
-  if (ex.mya_brush_begin(e, 0, pbuf[0], 3, 24, 0.8, 1.0, red, 0) !== 1) throw new Error("brush_begin failed");
+  if (ex.mya_brush_begin(e, 0, pbuf[0], 3, 24, 0.8, 1.0, red, 0, 1, 1) !== 1) throw new Error("brush_begin failed");
 });
 call("composite(笔画中)", () => ex.mya_composite(e, slot));
 call("brush_append", () => ex.mya_brush_append(e, pbuf[0], 3));

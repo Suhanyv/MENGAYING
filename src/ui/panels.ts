@@ -299,6 +299,7 @@ export class BrushPanel {
   private hardnessVal!: HTMLElement;
   private opacityVal!: HTMLElement;
   private swatch!: HTMLElement;
+  private pressureSel!: HTMLSelectElement;
 
   constructor(private rootEl: HTMLElement, private app: App) {
     this.build();
@@ -348,6 +349,30 @@ export class BrushPanel {
     this.swatch = h("span", "color-swatch");
     row.appendChild(this.swatch);
     this.rootEl.appendChild(row);
+
+    // 压感模式
+    const pRow = h("div", "brush-row");
+    pRow.append(h("span", "brush-label", t("brush.pressure")));
+    this.pressureSel = document.createElement("select");
+    const pOpts: [string, string][] = [
+      ["both", "pressure.both"],
+      ["size", "pressure.size"],
+      ["opacity", "pressure.opacity"],
+      ["off", "pressure.off"],
+    ];
+    for (const [v, key] of pOpts) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = t(key);
+      this.pressureSel.appendChild(o);
+    }
+    this.pressureSel.addEventListener("change", () => {
+      const v = this.pressureSel.value;
+      this.app.state.brushPressureSize = v === "both" || v === "size";
+      this.app.state.brushPressureOpacity = v === "both" || v === "opacity";
+    });
+    pRow.appendChild(this.pressureSel);
+    this.rootEl.appendChild(pRow);
   }
 
   render(): void {
@@ -359,6 +384,13 @@ export class BrushPanel {
     this.opacity.value = String(Math.round(s.brushOpacity * 100));
     this.opacityVal.textContent = Math.round(s.brushOpacity * 100) + "%";
     this.swatch.style.background = s.fg;
+    this.pressureSel.value = s.brushPressureSize
+      ? s.brushPressureOpacity
+        ? "both"
+        : "size"
+      : s.brushPressureOpacity
+        ? "opacity"
+        : "off";
   }
 }
 

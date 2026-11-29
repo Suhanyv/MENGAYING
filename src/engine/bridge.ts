@@ -44,10 +44,12 @@ export interface WasmExports {
   mya_brush_stroke(
     e: number, idx: number, ptsPtr: number, ptsCount: number,
     size: number, hardness: number, opacity: number, color: number, erase: number,
+    pressureSize: number, pressureOpacity: number,
   ): number;
   mya_brush_begin(
     e: number, idx: number, ptsPtr: number, ptsCount: number,
     size: number, hardness: number, opacity: number, color: number, erase: number,
+    pressureSize: number, pressureOpacity: number,
   ): number;
   mya_brush_append(e: number, ptsPtr: number, ptsCount: number): number;
   mya_brush_end(e: number): number;
@@ -160,6 +162,8 @@ export interface BrushPoint {
   x: number;
   y: number;
   pressure: number;
+  tiltX?: number;
+  tiltY?: number;
 }
 
 export interface BrushParams {
@@ -168,6 +172,8 @@ export interface BrushParams {
   opacity: number;
   color: number;
   erase: boolean;
+  pressureSize: boolean;
+  pressureOpacity: boolean;
 }
 
 export interface TextMetaJS {
@@ -423,11 +429,26 @@ export class Engine {
     const b = this.packPoints(pts);
     this.ex.mya_brush_stroke(
       this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.color, p.erase ? 1 : 0,
+      p.pressureSize ? 1 : 0, p.pressureOpacity ? 1 : 0,
     );
     this.freeBytes(b.ptr, b.len);
   }
 
+  /** 笔迹点打包：x, y, pressure, tiltX, tiltY（5 × f32） */
   private packPoints(pts: BrushPoint[]): { ptr: number; len: number } {
+    const buf = new Float32Array(pts.length * 5);
+    pts.forEach((pt, i) => {
+      buf[i * 5] = pt.x;
+      buf[i * 5 + 1] = pt.y;
+      buf[i * 5 + 2] = pt.pressure;
+      buf[i * 5 + 3] = pt.tiltX ?? 0;
+      buf[i * 5 + 4] = pt.tiltY ?? 0;
+    });
+    return this.scratchBytes(new Uint8Array(buf.buffer));
+  }
+
+  /** 蒙版笔迹点打包：x, y, pressure（3 × f32） */
+  private packMaskPoints(pts: BrushPoint[]): { ptr: number; len: number } {
     const buf = new Float32Array(pts.length * 3);
     pts.forEach((pt, i) => {
       buf[i * 3] = pt.x;
@@ -443,8 +464,8 @@ export class Engine {
     const b = this.packPoints(pts);
     this.ex.mya_brush_begin(
       this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.color, p.erase ? 1 : 0,
+      p.pressureSize ? 1 : 0, p.pressureOpacity ? 1 : 0,
     );
-    this.freeBytes(b.ptr, b.len);
   }
 
   brushAppend(pts: BrushPoint[]): void {
@@ -618,16 +639,14 @@ export class Engine {
 
   maskBegin(idx: number, pts: BrushPoint[], p: BrushParams): void {
     if (pts.length === 0) return;
-    const b = this.packPoints(pts);
+    const b = this.packMaskPoints(pts);
     this.ex.mya_mask_begin(this.id, idx, b.ptr, pts.length, p.size, p.hardness, p.opacity, p.erase ? 1 : 0);
-    this.freeBytes(b.ptr, b.len);
   }
 
   maskAppend(pts: BrushPoint[]): void {
     if (pts.length === 0) return;
-    const b = this.packPoints(pts);
+    const b = this.packMaskPoints(pts);
     this.ex.mya_mask_append(this.id, b.ptr, pts.length);
-    this.freeBytes(b.ptr, b.len);
   }
 
   maskEnd(): void {

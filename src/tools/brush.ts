@@ -7,7 +7,7 @@ export class BrushTool extends Tool {
   readonly id: string = "brush";
   cursor = "none";
   protected drawing = false;
-  protected pts: { x: number; y: number; pressure: number }[] = [];
+  protected pts: { x: number; y: number; pressure: number; tiltX: number; tiltY: number }[] = [];
   protected lastDoc: Vec2 = { x: -1e9, y: -1e9 };
   protected lastScreen: Vec2 = { x: -1e9, y: -1e9 };
 
@@ -15,7 +15,9 @@ export class BrushTool extends Tool {
     // 0=左键/笔尖，1=中键，5=笔尾橡皮
     if (e.button !== 0 && e.button !== 1 && e.button !== 5) return;
     this.drawing = true;
-    this.pts = [{ x: doc.x, y: doc.y, pressure: pressureOf(e) }];
+    const tiltX = e.pointerType === "pen" ? e.tiltX : 0;
+    const tiltY = e.pointerType === "pen" ? e.tiltY : 0;
+    this.pts = [{ x: doc.x, y: doc.y, pressure: pressureOf(e), tiltX, tiltY }];
     this.lastDoc = doc;
     this.lastScreen = screen;
     this.app.beginStroke();
@@ -38,11 +40,17 @@ export class BrushTool extends Tool {
     const dx = doc.x - prev.x;
     const dy = doc.y - prev.y;
     if (dx * dx + dy * dy < 0.25) {
-      // 距离过近：只更新压力
+      // 距离过近：只更新压力与倾斜
       prev.pressure = Math.max(prev.pressure, pressureOf(e));
+      if (e.pointerType === "pen") {
+        prev.tiltX = e.tiltX;
+        prev.tiltY = e.tiltY;
+      }
       return;
     }
-    this.pts.push({ x: doc.x, y: doc.y, pressure: pressureOf(e) });
+    const tiltX = e.pointerType === "pen" ? e.tiltX : 0;
+    const tiltY = e.pointerType === "pen" ? e.tiltY : 0;
+    this.pts.push({ x: doc.x, y: doc.y, pressure: pressureOf(e), tiltX, tiltY });
     this.app.previewStroke([this.pts[this.pts.length - 1]], false);
   }
 

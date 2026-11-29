@@ -1,4 +1,4 @@
-//! 画笔工具：圆形笔触、软边衰减、中点贝塞尔平滑 + 沿路径等距插值
+//! 画笔工具：圆形/椭圆（笔倾斜）笔触、软边衰减、压感动力学、中点贝塞尔平滑 + 沿路径等距插值
 
 use crate::mask::Mask;
 use crate::raster::Raster;
@@ -9,6 +9,9 @@ pub struct BrushPoint {
     pub x: f32,
     pub y: f32,
     pub pressure: f32,
+    /// 笔杆倾斜（度，-90..90，W3C PointerEvent tiltX/tiltY）
+    pub tilt_x: f32,
+    pub tilt_y: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -18,13 +21,17 @@ pub struct BrushParams {
     pub opacity: f32,  // 0..1
     pub color: Rgba,
     pub erase: bool,
+    /// 压力 → 笔触大小
+    pub pressure_size: bool,
+    /// 压力 → 不透明度
+    pub pressure_opacity: bool,
 }
 
 fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// 在 (x, y) 打一个圆形笔触（受选区蒙版约束）
+/// 圆形笔触（无倾斜）
 pub fn stamp(
     raster: &mut Raster,
     mask: Option<&Mask>,
@@ -36,18 +43,47 @@ pub fn stamp(
     color: Rgba,
     erase: bool,
 ) {
+    stamp_tilted(raster, mask, x, y, radius, hardness, opacity, color, erase, 0.0, 0.0);
+}
+
+/// 笔触（带倾斜）：笔杆倾斜方向拉长成椭圆，模拟真实笔压变形
+pub fn stamp_tilted(
+    raster: &mut Raster,
+    mask: Option<&Mask>,
+    x: f32,
+    y: f32,
+    radius: f32,
+    hardness: f32,
+    opacity: f32,
+    color: Rgba,
+    erase: bool,
+    tilt_x: f32,
+    tilt_y: f32,
+) {
     let r = radius.max(0.5);
     let hardness = hardness.clamp(0.0, 1.0);
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 {
         return;
     }
-    let x0 = ((x - r).floor() as i64).max(0) as u32;
-    let y0 = ((y - r).floor() as i64).max(0) as u32;
-    let x1 = ((x + r).ceil() as i64).clamp(0, raster.w as i64) as u32;
-    let y1 = ((y + r).ceil() as i64).clamp(0, raster.h as i64) as u32;
+    // 倾斜 → 椭圆足迹（沿倾斜方向拉长）
+    let tilt_m = (tilt_x * tilt_x + tilt_y * tilt_y).sqrt() / 90.0;
+    let tilt_m = tilt_m.clamp(0.0, 1.0);
+    let (cos, sin, rx, ry) = if tilt_m < 0.05 {
+        (1.0f32, 0.0f32, r, r)
+    } else {
+        let ang = tilt_y.atan2(tilt_x);
+        let (c, s) = (ang.cos(), ang.sin());
+        let rx = r * (1.0 + 1.4 * tilt_m);
+        let ry = (r * (1.0 - 0.6 * tilt_m)).max(0.25);
+        (c, s, rx, ry)
+    };
+    let ext = rx.max(ry).max(r) * 1.05;
+    let x0 = ((x - ext).floor() as i64).max(0) as u32;
+    let y0 = ((y - ext).floor() as i64).max(0) as u32;
+    let x1 = ((x + ext).ceil() as i64).clamp(0, raster.w as i64) as u32;
+    let y1 = ((y + ext).ceil() as i64).clamp(0, raster.h as i64) as u32;
     let falloff_zone = (1.0 - hardness).max(0.001);
-    let sr = 1.0 / (r * r);
 
     for py in y0..y1 {
         for px in x0..x1 {
@@ -58,7 +94,10 @@ pub fn stamp(
             }
             let dx = px as f32 + 0.5 - x;
             let dy = py as f32 + 0.5 - y;
-            let d2 = (dx * dx + dy * dy) * sr;
+            // 旋转到椭圆局部坐标
+            let ex = dx * cos + dy * sin;
+            let ey = -dx * sin + dy * cos;
+            let d2 = (ex * ex) / (rx * rx) + (ey * ey) / (ry * ry);
             if d2 >= 1.0 {
                 continue;
             }
@@ -103,10 +142,8 @@ pub struct StrokeSession {
     pub params: BrushParams,
     pub radius: f32,
     pub max_step: f32,
-    /// 上一个已输出的路径点（等距盖章基准）
     last_emitted: Option<BrushPoint>,
     carry: f32,
-    /// 平滑状态
     first: Option<BrushPoint>,
     prev: Option<BrushPoint>,
     last_mid: Option<BrushPoint>,
@@ -128,18 +165,40 @@ impl StrokeSession {
         }
     }
 
-    fn stamp_at(&self, raster: &mut Raster, mask: Option<&Mask>, x: f32, y: f32, pressure: f32) {
+    /// 压感动力学：压力 → 大小 / 不透明度（可配置）
+    fn stamp_at(
+        &self,
+        raster: &mut Raster,
+        mask: Option<&Mask>,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+    ) {
         let pr = pressure.clamp(0.02, 1.0);
-        stamp(
+        let radius = if self.params.pressure_size {
+            self.radius * (0.25 + 0.75 * pr)
+        } else {
+            self.radius
+        };
+        let opacity = if self.params.pressure_opacity {
+            self.params.opacity * (0.3 + 0.7 * pr)
+        } else {
+            self.params.opacity
+        };
+        stamp_tilted(
             raster,
             mask,
             x,
             y,
-            self.radius,
+            radius,
             self.params.hardness,
-            self.params.opacity * pr,
+            opacity,
             self.params.color,
             self.params.erase,
+            tilt_x,
+            tilt_y,
         );
     }
 
@@ -158,13 +217,15 @@ impl StrokeSession {
                     let x = last.x + dx * t;
                     let y = last.y + dy * t;
                     let pr = last.pressure + (pt.pressure - last.pressure) * t;
-                    self.stamp_at(raster, mask, x, y, pr);
+                    let tx = last.tilt_x + (pt.tilt_x - last.tilt_x) * t;
+                    let ty = last.tilt_y + (pt.tilt_y - last.tilt_y) * t;
+                    self.stamp_at(raster, mask, x, y, pr, tx, ty);
                     t += self.max_step / seg;
                 }
                 let last_t = t - self.max_step / seg;
                 self.carry = (1.0 - last_t) * seg;
             } else {
-                self.stamp_at(raster, mask, pt.x, pt.y, pt.pressure);
+                self.stamp_at(raster, mask, pt.x, pt.y, pt.pressure, pt.tilt_x, pt.tilt_y);
             }
             self.last_emitted = Some(pt);
         }
@@ -191,7 +252,15 @@ impl StrokeSession {
             let x = mt * mt * a.x + 2.0 * t * mt * c.x + t * t * d.x;
             let y = mt * mt * a.y + 2.0 * t * mt * c.y + t * t * d.y;
             let pr = mt * a.pressure + t * d.pressure;
-            out.push(BrushPoint { x, y, pressure: pr });
+            let tx = mt * a.tilt_x + t * d.tilt_x;
+            let ty = mt * a.tilt_y + t * d.tilt_y;
+            out.push(BrushPoint {
+                x,
+                y,
+                pressure: pr,
+                tilt_x: tx,
+                tilt_y: ty,
+            });
         }
         self.feed(raster, mask, &out);
     }
@@ -204,11 +273,12 @@ impl StrokeSession {
                     x: (prev.x + pt.x) * 0.5,
                     y: (prev.y + pt.y) * 0.5,
                     pressure: (prev.pressure + pt.pressure) * 0.5,
+                    tilt_x: (prev.tilt_x + pt.tilt_x) * 0.5,
+                    tilt_y: (prev.tilt_y + pt.tilt_y) * 0.5,
                 };
                 if let (Some(_f), Some(lm)) = (self.first, self.last_mid) {
                     self.emit_quad(raster, mask, lm, prev, mid);
                 } else if let Some(f) = self.first {
-                    // 起始段：第一个点 → 第一个中点（直线）
                     self.feed(raster, mask, &[f, mid]);
                 }
                 self.last_mid = Some(mid);

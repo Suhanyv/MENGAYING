@@ -715,15 +715,19 @@ pub extern "C" fn mya_brush_stroke(
     opacity: f32,
     color: u32,
     erase: u32,
+    pressure_size: u32,
+    pressure_opacity: u32,
 ) -> u32 {
     with_engine(e, |eng| {
-        let pts = unsafe { f32_at(pts_ptr, pts_count * 3) };
+        let pts = unsafe { f32_at(pts_ptr, pts_count * 5) };
         let mut v: Vec<BrushPoint> = Vec::with_capacity(pts_count as usize);
-        for c in pts.chunks_exact(3) {
+        for c in pts.chunks_exact(5) {
             v.push(BrushPoint {
                 x: c[0],
                 y: c[1],
                 pressure: c[2],
+                tilt_x: c[3],
+                tilt_y: c[4],
             });
         }
         if v.is_empty() {
@@ -735,6 +739,8 @@ pub extern "C" fn mya_brush_stroke(
             opacity,
             color: Rgba::from_u32(color),
             erase: erase != 0,
+            pressure_size: pressure_size != 0,
+            pressure_opacity: pressure_opacity != 0,
         };
         let mask = if eng.doc.sel_active {
             Some(&eng.doc.selection)
@@ -763,9 +769,11 @@ pub extern "C" fn mya_brush_begin(
     opacity: f32,
     color: u32,
     erase: u32,
+    pressure_size: u32,
+    pressure_opacity: u32,
 ) -> u32 {
     with_engine(e, |eng| {
-        let pts = unsafe { f32_at(pts_ptr, pts_count * 3) };
+        let pts = unsafe { f32_at(pts_ptr, pts_count * 5) };
         if pts_count == 0 {
             return 0;
         }
@@ -775,20 +783,26 @@ pub extern "C" fn mya_brush_begin(
             opacity,
             color: Rgba::from_u32(color),
             erase: erase != 0,
+            pressure_size: pressure_size != 0,
+            pressure_opacity: pressure_opacity != 0,
         };
         let first = BrushPoint {
             x: pts[0],
             y: pts[1],
             pressure: pts[2],
+            tilt_x: pts[3],
+            tilt_y: pts[4],
         };
         let mut sess = brush::StrokeSession::begin(p, first);
         let rest: Vec<BrushPoint> = pts
-            .chunks_exact(3)
+            .chunks_exact(5)
             .skip(1)
             .map(|c| BrushPoint {
                 x: c[0],
                 y: c[1],
                 pressure: c[2],
+                tilt_x: c[3],
+                tilt_y: c[4],
             })
             .collect();
         ensure_comp_cache(eng, idx);
@@ -816,13 +830,15 @@ pub extern "C" fn mya_brush_begin(
 #[no_mangle]
 pub extern "C" fn mya_brush_append(e: u32, pts_ptr: u32, pts_count: u32) -> u32 {
     with_engine(e, |eng| {
-        let pts = unsafe { f32_at(pts_ptr, pts_count * 3) };
+        let pts = unsafe { f32_at(pts_ptr, pts_count * 5) };
         let v: Vec<BrushPoint> = pts
-            .chunks_exact(3)
+            .chunks_exact(5)
             .map(|c| BrushPoint {
                 x: c[0],
                 y: c[1],
                 pressure: c[2],
+                tilt_x: c[3],
+                tilt_y: c[4],
             })
             .collect();
         let Some((idx, sess)) = eng.stroke_session.as_mut() else {
@@ -1797,6 +1813,8 @@ fn mask_pts(pts_ptr: u32, pts_count: u32) -> Vec<BrushPoint> {
             x: c[0],
             y: c[1],
             pressure: c[2],
+            tilt_x: 0.0,
+            tilt_y: 0.0,
         })
         .collect()
 }
@@ -1840,6 +1858,8 @@ pub extern "C" fn mya_mask_begin(
             opacity,
             color,
             erase: false,
+            pressure_size: false,
+            pressure_opacity: true,
         };
         let mut sess = brush::StrokeSession::begin(p, v[0]);
         let rest: Vec<BrushPoint> = v.into_iter().skip(1).collect();
