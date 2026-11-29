@@ -6,6 +6,7 @@
   --bg-hover: #22263d;
   --bg-active: #2a2f4e;
   --border: #2b3049;
+  --pop: #20233a;
   --text: #eef0f8;
   --muted: #8f96ad;
   --accent: #7d8ff2;
@@ -13,6 +14,9 @@
   --accent-soft: rgba(125, 143, 242, 0.16);
   --grad: linear-gradient(120deg, #6d8df2 0%, #9a6ff0 55%, #e97ab5 100%);
   --danger: #ff6b81;
+  --canvasA: #d5e2fb;
+  --canvasB: #ddd2f8;
+  --canvasC: #fbd6e8;
 }
 
 * {
@@ -131,7 +135,7 @@ input[type="range"] {
   position: fixed;
   z-index: 1000;
   min-width: 210px;
-  background: #20233a;
+  background: var(--pop);
   border: 1px solid var(--border);
   border-radius: 8px;
   box-shadow: 0 10px 32px rgba(10, 12, 30, 0.65), 0 0 0 1px rgba(125, 143, 242, 0.08);
@@ -230,8 +234,8 @@ input[type="range"] {
   position: relative;
   flex: 1;
   min-height: 0;
-  /* 画布外区域：蓝 → 粉 渐变 */
-  background: linear-gradient(135deg, #cfe4f7 0%, #9fc3f0 45%, #f2a9c6 100%);
+  /* 画布外区域：跟随主题强调色自动协调 */
+  background: linear-gradient(135deg, var(--canvasA) 0%, var(--canvasB) 45%, var(--canvasC) 100%);
   overflow: hidden;
 }
 
@@ -639,7 +643,7 @@ input[type="range"] {
 }
 
 .modal {
-  background: #1f2237;
+  background: var(--pop);
   border: 1px solid var(--border);
   border-radius: 10px;
   min-width: 320px;
@@ -805,6 +809,44 @@ input[type="range"] {
   background: rgba(255, 255, 255, 0.04);
 }
 
+/* 主题面板 */
+.theme-presets {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+  padding: 4px 10px 8px;
+}
+
+.theme-chip {
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: transform 0.08s;
+}
+
+.theme-chip:hover {
+  transform: scale(1.1);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+}
+
+.theme-row {
+  display: grid;
+  grid-template-columns: 84px 1fr;
+  gap: 8px;
+  align-items: center;
+  padding: 3px 10px;
+}
+
+.theme-row input[type="color"] {
+  width: 100%;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: none;
+}
+
 /* 滚动条 */
 ::-webkit-scrollbar {
   width: 8px;
@@ -826,7 +868,7 @@ input[type="range"] {
   position: fixed;
   z-index: 2500;
   min-width: 230px;
-  background: #20233a;
+  background: var(--pop);
   border: 1px solid var(--border);
   border-radius: 8px;
   box-shadow: 0 12px 36px rgba(8, 10, 24, 0.65), 0 0 0 1px rgba(125, 143, 242, 0.08);
@@ -910,7 +952,7 @@ input[type="range"] {
   right: 18px;
   bottom: 40px;
   z-index: 3000;
-  background: #20233a;
+  background: var(--pop);
   border: 1px solid rgba(125, 143, 242, 0.4);
   color: var(--text);
   padding: 9px 14px;

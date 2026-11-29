@@ -32,6 +32,8 @@ import { showModal, confirm, type Field } from "./ui/modal";
 import { showContextMenu, type CtxRow } from "./ui/contextmenu";
 import { LayersPanel, BrushPanel, ColorPanel, HistoryPanel } from "./ui/panels";
 import { NavigatorPanel } from "./ui/navigator";
+import { ThemePanel } from "./ui/themepanel";
+import { applyTheme, DEFAULT_THEME, type ThemeDef } from "./theme";
 import { ApiPanel } from "./api/panel";
 import { t, setLang, type Lang } from "./i18n";
 import { isTauri, b64ToBytes, bytesToB64, clipboardWriteImage, clipboardReadImage } from "./util";
@@ -114,6 +116,7 @@ export class App implements AppLike {
     brushPressureSize: true,
     brushPressureOpacity: true,
     brushPressureCurve: 0 as 0 | 1 | 2,
+    theme: { ...DEFAULT_THEME } as ThemeDef,
   };
 
   private transformState: {
@@ -178,6 +181,7 @@ export class App implements AppLike {
   private colorPanel!: ColorPanel;
   private historyPanel!: HistoryPanel;
   private navPanel!: NavigatorPanel;
+  private themePanel!: ThemePanel;
   private navThumb: HTMLCanvasElement | null = null;
 
   constructor(private root: HTMLElement, private ex: WasmExports) {
@@ -201,6 +205,7 @@ export class App implements AppLike {
     this.startFrame();
     this.startAutosave();
     void this.loadRecent();
+    void this.loadTheme();
     void this.restoreAutosavePrompt();
     this.installErrorLogger();
   }
@@ -322,12 +327,15 @@ export class App implements AppLike {
     const apiBox = mk();
     const navBox = mk();
     this.navPanel = new NavigatorPanel(navBox, this);
+    const themeBox = mk();
+    this.themePanel = new ThemePanel(themeBox, this);
     this.colorPanel = new ColorPanel(colorBox, this);
     this.brushPanel = new BrushPanel(brushBox, this);
     this.layersPanel = new LayersPanel(layersBox, this);
     this.historyPanel = new HistoryPanel(historyBox, this);
     void new ApiPanel(apiBox, this);
     this.right.insertBefore(navBox, colorBox);
+    this.right.insertBefore(themeBox, navBox);
 
     this.overlayCanvas.style.cursor = this.activeTool.cursor;
     this.statusTool.textContent = tl(`tool.${this.activeTool.id}`);
@@ -964,6 +972,33 @@ export class App implements AppLike {
     const recent = Array.isArray(s.recent) ? (s.recent as string[]) : [];
     this.state.recentPaths = recent;
     this.buildMenuBar();
+  }
+
+  // ================= 主题 =================
+
+  private async loadTheme(): Promise<void> {
+    const s = await this.readAppSettings();
+    const th = s.theme as Partial<ThemeDef> | undefined;
+    if (th && th.accentA && th.accentB && th.bg) {
+      this.state.theme = { accentA: th.accentA, accentB: th.accentB, bg: th.bg };
+    }
+    applyTheme(this.state.theme);
+    this.themePanel?.render();
+  }
+
+  saveTheme(def: ThemeDef): void {
+    this.state.theme = { ...def };
+    applyTheme(def);
+    this.themePanel?.render();
+    void (async () => {
+      const s = await this.readAppSettings();
+      s.theme = { accentA: def.accentA, accentB: def.accentB, bg: def.bg };
+      await this.writeAppSettings(s);
+    })();
+  }
+
+  resetTheme(): void {
+    this.saveTheme({ ...DEFAULT_THEME });
   }
 
   private async pushRecent(path: string): Promise<void> {
