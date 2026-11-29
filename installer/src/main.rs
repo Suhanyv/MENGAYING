@@ -130,7 +130,12 @@ impl eframe::App for Installer {
                     ui.label("· 原生 Windows 程序（非网页壳），启动快、笔画丝滑");
                     ui.label("· 安装后自动创建桌面快捷方式与卸载程序");
                     ui.label("· 安装位置可自选（默认在用户目录，无需管理员权限）");
-                    ui.add_space(16.0);
+                    ui.add_space(10.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(232, 120, 36),
+                        "提示：如果绘画时感觉卡顿，请在图层面板把背景层删除（全白不透明背景层会明显拖慢绘制速度）。",
+                    );
+                    ui.add_space(10.0);
                     ui.label(egui::RichText::new(format!(
                         "程序大小：{:.1} MB",
                         PAYLOAD.len() as f64 / 1024.0 / 1024.0
