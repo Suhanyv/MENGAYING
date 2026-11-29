@@ -659,6 +659,49 @@ impl App {
 
     // ---------- 文档操作 ----------
 
+    /// 安装到本机：复制自身到 %LOCALAPPDATA%\MENGAYING 并创建桌面快捷方式
+    fn install_self(&mut self) {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("获取程序路径失败: {e}");
+                return;
+            }
+        };
+        let base = std::env::var("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("C:\\"));
+        let dest_dir = base.join("MENGAYING");
+        let dest_exe = dest_dir.join("MENGAYING.exe");
+        if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+            self.status = format!("创建目录失败: {e}");
+            return;
+        }
+        // 如果当前就在目标位置，跳过复制
+        let already = exe
+            .to_string_lossy()
+            .trim_end_matches("mengaying-native.exe")
+            .to_lowercase()
+            == dest_dir.to_string_lossy().to_lowercase() + "\\";
+        if !already {
+            if let Err(e) = std::fs::copy(&exe, &dest_exe) {
+                self.status = format!("复制失败: {e}");
+                return;
+            }
+        }
+        // 桌面快捷方式（调用系统 PowerShell，不落地任何脚本文件）
+        let script = format!(
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\MENGAYING 原生版.lnk'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{},0'; $s.Description='MENGAYING 绘画软件'; $s.Save()",
+            dest_exe.display(),
+            dest_dir.display(),
+            dest_exe.display()
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .status();
+        self.status = format!("已安装到 {}，桌面快捷方式已创建", dest_dir.display());
+    }
+
     fn new_doc(&mut self) {
         let dd = self.data_dir.clone();
         let eng = Engine::new(1920, 1080, Rgba::WHITE);
@@ -2323,7 +2366,11 @@ impl App {
             });
             ui.menu_button("帮助", |ui| {
                 if ui.button("关于").clicked() {
-                    self.status = "MENGAYING 原生版 v0.1 —— Rust 引擎 + egui 界面".to_owned();
+                    self.status = "MENGAYING 原生版 v0.4 —— Rust 引擎 + egui 界面".to_owned();
+                    ui.close_menu();
+                }
+                if ui.button("安装到本机（创建桌面快捷方式）").clicked() {
+                    self.install_self();
                     ui.close_menu();
                 }
             });

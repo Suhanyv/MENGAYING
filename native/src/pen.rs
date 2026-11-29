@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::Pointer::{
-    GetPointerPenInfo, GetPointerType, POINTER_FLAG_INCONTACT, POINTER_PEN_INFO,
+    GetPointerInfo, GetPointerPenInfo, GetPointerType, POINTER_FLAG_INCONTACT, POINTER_INFO,
+    POINTER_PEN_INFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     PT_PEN, WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP,
@@ -92,14 +93,20 @@ unsafe extern "system" fn pen_subclass(
             PTR_MSGS.fetch_add(1, Ordering::Relaxed);
             let pid = w as u32;
             if (1..0xFFFF).contains(&pid) {
+                // 优先用 GetPointerInfo（消息自带 pointerType，GetPointerType 常因指针失效）
+                let mut pinfo: POINTER_INFO = std::mem::zeroed();
                 let mut t: windows_sys::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE = 0;
-                if GetPointerType(pid, &mut t) != 0 {
-                    if let Ok(mut h) = PTR_TYPES.lock() {
-                        if (t as usize) < h.len() {
-                            h[t as usize] += 1;
-                        }
+                if GetPointerInfo(pid, &mut pinfo) != 0 {
+                    t = pinfo.pointerType as _;
+                } else if GetPointerType(pid, &mut t) == 0 {
+                    t = 0;
+                }
+                if let Ok(mut h) = PTR_TYPES.lock() {
+                    if (t as usize) < h.len() {
+                        h[t as usize] += 1;
                     }
-                    if t == PT_PEN {
+                }
+                if t == PT_PEN {
                     PEN_MSGS.fetch_add(1, Ordering::Relaxed);
                     let mut info: POINTER_PEN_INFO = std::mem::zeroed();
                     if GetPointerPenInfo(pid, &mut info) != 0 {
@@ -109,7 +116,6 @@ unsafe extern "system" fn pen_subclass(
                             info.tiltY as f32,
                             (info.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0,
                         );
-                    }
                     }
                 }
             }
