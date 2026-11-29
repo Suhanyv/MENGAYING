@@ -82,7 +82,7 @@ impl DocMeta {
             .enumerate()
             .map(|(i, m)| {
                 let raster = if let Some(r) = old.get_mut(i) {
-                    std::mem::take(r)
+                    std::mem::replace(r, Raster::new(self.w, self.h))
                 } else {
                     Raster::new(self.w, self.h)
                 };
