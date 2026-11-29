@@ -170,6 +170,10 @@ struct App {
     last_penlog: std::time::Instant,
     // 主题
     theme: theme::ThemeDef,
+    // 面板布局
+    show_left: bool,
+    show_right: bool,
+    right_width: f32,
 }
 
 fn next_id(doc: &Document) -> u32 {
@@ -240,6 +244,23 @@ impl App {
         // 数位板笔输入（压力/倾斜）：窗口子类化，懒安装（首帧由 sample() 触发）
         pen::install();
 
+        // 面板布局（持久化）
+        let (show_left, show_right, right_width) = std::fs::read_to_string(dd.join("panels.txt"))
+            .ok()
+            .and_then(|s| {
+                let v: Vec<&str> = s.trim().split('|').collect();
+                if v.len() == 3 {
+                    Some((
+                        v[0].trim() == "1",
+                        v[1].trim() == "1",
+                        v[2].trim().parse::<f32>().unwrap_or(280.0).clamp(200.0, 500.0),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((true, true, 280.0));
+
         let eng = Engine::new(1920, 1080, Rgba::WHITE);
         Self {
             eng,
@@ -302,6 +323,9 @@ impl App {
             show_help: false,
             last_penlog: std::time::Instant::now(),
             theme,
+            show_left,
+            show_right,
+            right_width,
         }
     }
 
@@ -461,6 +485,9 @@ impl App {
             show_help: false,
             last_penlog: std::time::Instant::now(),
             theme: self.theme,
+            show_left: self.show_left,
+            show_right: self.show_right,
+            right_width: self.right_width,
         };
     }
 
@@ -1168,6 +1195,11 @@ impl App {
             if i.key_pressed(Key::F1) {
                 self.show_help = true;
             }
+            if i.key_pressed(Key::F9) {
+                self.show_left = !self.show_left;
+                self.show_right = !self.show_right;
+                self.save_panels();
+            }
             if i.key_pressed(Key::Delete) {
                 // 清除选区内容
                 if self.eng.doc.sel_active && self.eng.doc.selection.any() {
@@ -1535,6 +1567,19 @@ impl App {
         let _ = std::fs::write(self.data_dir.join("theme.txt"), theme::to_line(&self.theme));
     }
 
+    /// 持久化面板布局
+    fn save_panels(&mut self) {
+        let _ = std::fs::write(
+            self.data_dir.join("panels.txt"),
+            format!(
+                "{}|{}|{}",
+                if self.show_left { 1 } else { 0 },
+                if self.show_right { 1 } else { 0 },
+                self.right_width
+            ),
+        );
+    }
+
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("文件", |ui| {
@@ -1706,6 +1751,25 @@ impl App {
                     self.view.scale = (self.view.scale * 0.8).max(0.02);
                     ui.close_menu();
                 }
+                ui.separator();
+                let l = if self.show_left { "✓ 左侧工具栏" } else { "　左侧工具栏" };
+                if ui.button(l).clicked() {
+                    self.show_left = !self.show_left;
+                    self.save_panels();
+                    ui.close_menu();
+                }
+                let r = if self.show_right { "✓ 右侧面板" } else { "　右侧面板" };
+                if ui.button(r).clicked() {
+                    self.show_right = !self.show_right;
+                    self.save_panels();
+                    ui.close_menu();
+                }
+                if ui.button("切换两侧面板 (F9)").clicked() {
+                    self.show_left = !self.show_left;
+                    self.show_right = !self.show_right;
+                    self.save_panels();
+                    ui.close_menu();
+                }
             });
             ui.menu_button("帮助", |ui| {
                 if ui.button("关于").clicked() {
@@ -1723,26 +1787,35 @@ impl eframe::App for App {
             self.menu(ui);
         });
 
-        egui::SidePanel::left("tools")
-            .resizable(false)
-            .default_width(46.0)
-            .show(ctx, |ui| {
-                ui.add_space(4.0);
-                self.tools_panel(ui);
-            });
+        if self.show_left {
+            egui::SidePanel::left("tools")
+                .resizable(false)
+                .default_width(46.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    self.tools_panel(ui);
+                });
+        }
 
-        egui::SidePanel::right("panels")
-            .resizable(true)
-            .default_width(280.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(4.0);
-                        self.right_panels(ui);
-                        ui.add_space(20.0);
-                    });
-            });
+        if self.show_right {
+            let resp = egui::SidePanel::right("panels")
+                .resizable(true)
+                .default_width(self.right_width)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            self.right_panels(ui);
+                            ui.add_space(20.0);
+                        });
+                });
+            let w = resp.response.rect.width();
+            if (w - self.right_width).abs() > 1.0 {
+                self.right_width = w;
+                self.save_panels();
+            }
+        }
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
