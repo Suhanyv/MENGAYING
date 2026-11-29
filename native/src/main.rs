@@ -1737,22 +1737,23 @@ impl App {
     // ---------- 面板 ----------
 
     fn tools_panel(&mut self, ui: &mut egui::Ui) {
+        // 文字图标（egui 自带字体不含 emoji，用单字保证一定显示）
         let tools = [
-            (Tool::Brush, "🖌"),
-            (Tool::Eraser, "🧽"),
-            (Tool::Move, "✥"),
-            (Tool::Bucket, "🪣"),
-            (Tool::Gradient, "🌗"),
-            (Tool::Shape, "◈"),
-            (Tool::Text, "🅃"),
-            (Tool::Eyedropper, "💧"),
-            (Tool::Hand, "✋"),
-            (Tool::Zoom, "🔍"),
-            (Tool::RectSel, "▭"),
+            (Tool::Brush, "笔"),
+            (Tool::Eraser, "橡"),
+            (Tool::Move, "移"),
+            (Tool::Bucket, "桶"),
+            (Tool::Gradient, "渐"),
+            (Tool::Shape, "形"),
+            (Tool::Text, "字"),
+            (Tool::Eyedropper, "吸"),
+            (Tool::Hand, "抓"),
+            (Tool::Zoom, "放"),
+            (Tool::RectSel, "选"),
         ];
         for (t, icon) in tools {
             let sel = self.tool == t;
-            let btn = egui::Button::new(egui::RichText::new(icon).size(18.0))
+            let btn = egui::Button::new(egui::RichText::new(icon).size(16.0))
                 .fill(if sel {
                     theme::accent(&self.theme)
                 } else {
@@ -1777,7 +1778,7 @@ impl App {
 
     fn right_panels(&mut self, ui: &mut egui::Ui) {
         // 主题
-        egui::CollapsingHeader::new(egui::RichText::new("🎨 主题").strong())
+        egui::CollapsingHeader::new(egui::RichText::new("主题").strong())
             .default_open(false)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1828,7 +1829,7 @@ impl App {
             });
 
         // 颜色
-        egui::CollapsingHeader::new(egui::RichText::new("🎨 颜色").strong())
+        egui::CollapsingHeader::new(egui::RichText::new("颜色").strong())
             .default_open(true)
             .show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1858,7 +1859,7 @@ impl App {
         });
 
         // 画笔
-        egui::CollapsingHeader::new(egui::RichText::new("🖌 画笔").strong())
+        egui::CollapsingHeader::new(egui::RichText::new("画笔").strong())
             .default_open(true)
             .show(ui, |ui| {
         ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=400.0).step_by(1.0).text("大小"));
@@ -1952,7 +1953,7 @@ impl App {
                 }
                 self.refresh_composite();
             }
-            if ui.button("🗑").on_hover_text("删除当前图层").clicked()
+            if ui.button("删除").on_hover_text("删除当前图层").clicked()
                 && self.eng.doc.layers.len() > 1
             {
                 self.eng.history.begin(&self.eng.doc);
@@ -2024,7 +2025,7 @@ impl App {
         });
 
         // 导航缩略图（可停用；作画时自动暂停）
-        egui::CollapsingHeader::new(egui::RichText::new("🗺 导航").strong())
+        egui::CollapsingHeader::new(egui::RichText::new("导航").strong())
             .default_open(self.show_nav)
             .show(ui, |ui| {
                 if !self.show_nav {
@@ -2388,10 +2389,10 @@ impl eframe::App for App {
                     self.status
                 ));
                 // 旋转按钮（笔可直接点击）
-                if ui.button("⟲ 左转15°").clicked() {
+                if ui.button("左转15°").clicked() {
                     self.view.rot -= std::f32::consts::PI / 12.0;
                 }
-                if ui.button("⟳ 右转15°").clicked() {
+                if ui.button("右转15°").clicked() {
                     self.view.rot += std::f32::consts::PI / 12.0;
                 }
                 if ui.button("回正").clicked() {
