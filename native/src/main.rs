@@ -343,6 +343,46 @@ impl App {
 
     fn refresh_composite(&mut self) {
         self.eng.refresh_composite();
+        // 全量复合后拆分缓存失效（版本未变，手动清）
+        self.eng.comp_cache = None;
+        self.tex_dirty = true;
+    }
+
+    /// 笔画期间实时合成：拆分缓存（底层 ⊕ 活动层 ⊕ 上层），每帧仅混合活动层
+    fn refresh_split(&mut self, idx: usize) {
+        let (w, h) = (self.eng.doc.w, self.eng.doc.h);
+        let valid = self
+            .eng
+            .comp_cache
+            .as_ref()
+            .map(|(v, i, _, _)| *v == self.eng.doc_version && *i == idx as u32)
+            .unwrap_or(false);
+        if !valid {
+            let mut base = Raster::new(w, h);
+            self.eng.doc.composite_range_into(0, idx, &mut base);
+            let mut above = Raster::new(w, h);
+            self.eng
+                .doc
+                .composite_range_into(idx + 1, self.eng.doc.layers.len(), &mut above);
+            self.eng.comp_cache = Some((self.eng.doc_version, idx as u32, base, above));
+        }
+        if let Some((_, _, base, above)) = &self.eng.comp_cache {
+            if self.eng.out_rgba.px.len() == base.px.len() {
+                self.eng.out_rgba.px.copy_from_slice(&base.px);
+                if let Some(l) = self.eng.doc.layers.get(idx) {
+                    if l.visible {
+                        mengaying_engine::composite::over_layer(&mut self.eng.out_rgba, l);
+                    }
+                }
+                mengaying_engine::composite::over_raster(
+                    &mut self.eng.out_rgba,
+                    above,
+                    mengaying_engine::types::BlendMode::Normal,
+                    1.0,
+                    None,
+                );
+            }
+        }
         self.tex_dirty = true;
     }
 
@@ -583,7 +623,10 @@ impl App {
                     tilt_y: ty,
                 }],
             );
-            self.tex_dirty = true;
+            let idx = *idx;
+            drop(sess);
+            // 实时合成（拆分缓存：底层⊕活动层⊕上层）
+            self.refresh_split(idx);
         }
     }
 
@@ -861,7 +904,7 @@ impl App {
                     (d.x / self.view.scale).round() as i64,
                     (d.y / self.view.scale).round() as i64,
                 );
-                self.tex_dirty = true;
+                self.refresh_split(idx);
                 ui.ctx().request_repaint();
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) && self.drawing {
