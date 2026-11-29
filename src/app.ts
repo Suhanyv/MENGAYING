@@ -130,6 +130,7 @@ export class App implements AppLike {
   private spaceHeld = false;
   private pointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist = 0;
+  private interactionPointerId = -1;
 
   private gl: GLView;
   private tools = new Map<string, Tool>();
@@ -2076,9 +2077,11 @@ export class App implements AppLike {
       }
       if (e.button === 1) {
         this.panState = { last: p.screen };
+        this.interactionPointerId = e.pointerId;
         e.preventDefault();
         return;
       }
+      this.interactionPointerId = e.pointerId;
       this.activeTool.onPointerDown(e, p.doc, p.screen);
     });
     this.overlayCanvas.addEventListener("pointermove", (e) => {
@@ -2119,11 +2122,15 @@ export class App implements AppLike {
     const endPointer = (e: PointerEvent) => {
       const p = this.posFromEvent(e);
       this.penErase = false;
+      // 双指追踪：任何指针抬起都更新，但只有"发起交互的指针"结束工具操作
       if (this.pointers.has(e.pointerId)) {
         this.pointers.delete(e.pointerId);
         if (this.pointers.size < 2) this.lastPinchDist = 0;
+      }
+      if (e.pointerId !== this.interactionPointerId) {
         return;
       }
+      this.interactionPointerId = -1;
       if (this.transformState) {
         this.handleTransformUp();
         return;

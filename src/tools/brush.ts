@@ -27,6 +27,13 @@ export class BrushTool extends Tool {
     this.lastDoc = doc;
     this.lastScreen = screen;
     if (!this.drawing) return;
+    // 兜底：按键已松开却没收到 pointerup（驱动/手势异常）→ 强制收笔
+    if (e.buttons === 0) {
+      this.drawing = false;
+      this.app.endStroke();
+      this.pts = [];
+      return;
+    }
     const prev = this.pts[this.pts.length - 1];
     const dx = doc.x - prev.x;
     const dy = doc.y - prev.y;
