@@ -113,8 +113,12 @@ impl Raster {
                 let mut j = i + 1;
                 while lit < 128 && j < n {
                     let q = &self.px[j * 4..j * 4 + 4];
-                    let next = &self.px[(j + 1) * 4..(j + 1) * 4 + 4];
-                    if j + 1 < n && q == next {
+                    let repeated = if j + 1 < n {
+                        &self.px[(j + 1) * 4..(j + 1) * 4 + 4] == q
+                    } else {
+                        false
+                    };
+                    if repeated {
                         break;
                     }
                     lit += 1;

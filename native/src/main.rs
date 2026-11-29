@@ -2253,11 +2253,14 @@ impl eframe::App for App {
                     self.view.rot = 0.0;
                 }
                 let (pen_active, s) = pen::sample();
-                let (pmsg, pmsg2, installed) = pen::stats();
+                let (pmsg, pmsg2, installed, types) = pen::stats();
                 let (wt_open, wt_pkts) = wintab::stats();
                 ui.separator();
                 ui.label(format!(
-                    "指针 {pmsg} · 笔 {pmsg2} · WinTab {} {} · {}",
+                    "指针 {pmsg} · 类型 触{}/笔{}/鼠{} · 笔 {pmsg2} · WinTab {} {} · {}",
+                    types[2],
+                    types[3],
+                    types[4],
                     if wt_open { "开" } else { "无" },
                     wt_pkts,
                     if installed { "已挂载" } else { "未挂载" }
@@ -2304,14 +2307,15 @@ impl eframe::App for App {
         // 压感诊断日志（每 5 秒）
         if now.duration_since(self.last_penlog) > std::time::Duration::from_secs(5) {
             self.last_penlog = now;
-            let (pm, penm, inst) = pen::stats();
+            let (pm, penm, inst, types) = pen::stats();
             let (wt_open, wt_pkts) = wintab::stats();
             let wt_res = wintab::OPEN_RESULT.load(std::sync::atomic::Ordering::Relaxed);
             let (active, s) = pen::sample();
             let _ = std::fs::write(
                 "F:\\temp\\native-pen.log",
                 format!(
-                    "指针 {pm} 笔 {penm} WinTab开 {} 包 {wt_pkts} 结果 {wt_res} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
+                    "指针 {pm} 类型[触{} 笔{} 鼠{}] 笔 {penm} WinTab开 {} 包 {wt_pkts} 结果 {wt_res} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
+                    types[2], types[3], types[4],
                     wt_open,
                     inst,
                     s.pressure,

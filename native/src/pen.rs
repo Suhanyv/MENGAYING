@@ -43,6 +43,8 @@ static INSTALLED: AtomicUsize = AtomicUsize::new(0);
 /// 诊断计数：收到的指针消息数 / 识别为笔的消息数
 static PTR_MSGS: AtomicUsize = AtomicUsize::new(0);
 static PEN_MSGS: AtomicUsize = AtomicUsize::new(0);
+/// 各指针类型消息数（索引 = POINTER_INPUT_TYPE: 1..4）
+static PTR_TYPES: Mutex<[usize; 5]> = Mutex::new([0; 5]);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -87,7 +89,13 @@ unsafe extern "system" fn pen_subclass(
             let pid = w as u32;
             if (1..0xFFFF).contains(&pid) {
                 let mut t: windows_sys::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE = 0;
-                if GetPointerType(pid, &mut t) != 0 && t == PT_PEN {
+                if GetPointerType(pid, &mut t) != 0 {
+                    if let Ok(mut h) = PTR_TYPES.lock() {
+                        if (t as usize) < h.len() {
+                            h[t as usize] += 1;
+                        }
+                    }
+                    if t == PT_PEN {
                     PEN_MSGS.fetch_add(1, Ordering::Relaxed);
                     let mut info: POINTER_PEN_INFO = std::mem::zeroed();
                     if GetPointerPenInfo(pid, &mut info) != 0 {
@@ -97,6 +105,7 @@ unsafe extern "system" fn pen_subclass(
                             info.tiltY as f32,
                             (info.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0,
                         );
+                    }
                     }
                 }
             }
@@ -180,12 +189,14 @@ pub fn install() {
     }
 }
 
-/// 诊断统计：(指针消息数, 笔消息数, 子类化是否已安装)
-pub fn stats() -> (usize, usize, bool) {
+/// 诊断统计：(指针消息数, 笔消息数, 是否已安装, 各类型直方图[指针/触摸/笔/鼠标])
+pub fn stats() -> (usize, usize, bool, [usize; 5]) {
+    let h = PTR_TYPES.lock().map(|h| *h).unwrap_or([0; 5]);
     (
         PTR_MSGS.load(Ordering::Relaxed),
         PEN_MSGS.load(Ordering::Relaxed),
         INSTALLED.load(Ordering::Relaxed) != 0,
+        h,
     )
 }
 
