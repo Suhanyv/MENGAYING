@@ -70,8 +70,10 @@ MIT License，详见 [LICENSE](LICENSE)。
 
 ## 支持这个项目
 
-如果你喜欢 MENGAYING，欢迎赞助支持。赞助的款项将全部用于后续的开发与问题修复。
+如果你喜欢 MENGAYING，欢迎赞助支持。赞助的款项将全部用于后续的开发与问题修复。同时有任何问题和bug都可以发往邮箱
 
 **赞助链接：** <https://ifdian.net/a/MENGAYING>
+
+**邮箱：**<3619996982@qq.com>
 
 感谢每一位支持者 ❤️
