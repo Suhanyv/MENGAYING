@@ -1,18 +1,18 @@
 /* MENGAYING — PS 风格深色主题 */
 
 :root {
-  --bg: #17181d;
-  --bg-panel: #1e2026;
-  --bg-hover: #272a32;
-  --bg-active: #32353f;
-  --border: #2e313a;
-  --text: #eceef4;
-  --muted: #9ba0ad;
-  --accent: #7a6cf0;
-  --accent-2: #f062a8;
-  --accent-soft: rgba(122, 108, 240, 0.22);
-  --grad: linear-gradient(120deg, #5a8df0 0%, #7a6cf0 50%, #f062a8 100%);
-  --danger: #ff5a6e;
+  --bg: #151827;
+  --bg-panel: #1b1e30;
+  --bg-hover: #22263d;
+  --bg-active: #2a2f4e;
+  --border: #2b3049;
+  --text: #eef0f8;
+  --muted: #8f96ad;
+  --accent: #7d8ff2;
+  --accent-2: #e97ab5;
+  --accent-soft: rgba(125, 143, 242, 0.16);
+  --grad: linear-gradient(120deg, #6d8df2 0%, #9a6ff0 55%, #e97ab5 100%);
+  --danger: #ff6b81;
 }
 
 * {
@@ -67,6 +67,7 @@ input:focus,
 select:focus,
 textarea:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(125, 143, 242, 0.18);
 }
 
 input[type="range"] {
@@ -130,10 +131,10 @@ input[type="range"] {
   position: fixed;
   z-index: 1000;
   min-width: 210px;
-  background: var(--bg-panel);
+  background: #20233a;
   border: 1px solid var(--border);
-  border-radius: 4px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  border-radius: 8px;
+  box-shadow: 0 10px 32px rgba(10, 12, 30, 0.65), 0 0 0 1px rgba(125, 143, 242, 0.08);
   padding: 4px;
   display: flex;
   flex-direction: column;
@@ -151,8 +152,12 @@ input[type="range"] {
 }
 
 .menu-item:hover {
-  background: var(--grad);
+  background: var(--accent-soft);
   color: #fff;
+}
+
+.menu-item:hover .menu-shortcut {
+  color: rgba(255, 255, 255, 0.75);
 }
 
 .menu-shortcut {
@@ -162,6 +167,10 @@ input[type="range"] {
 
 .menu-item:hover .menu-shortcut {
   color: rgba(255, 255, 255, 0.8);
+}
+
+.menu-item:hover {
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .menu-sep {
@@ -630,13 +639,13 @@ input[type="range"] {
 }
 
 .modal {
-  background: var(--bg-panel);
+  background: #1f2237;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 10px;
   min-width: 320px;
   max-width: 460px;
   padding: 14px 16px;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 18px 56px rgba(8, 10, 24, 0.7), 0 0 0 1px rgba(125, 143, 242, 0.1);
 }
 
 .modal-title {
@@ -675,6 +684,12 @@ input[type="range"] {
   text-align: right;
   color: var(--accent);
   font-family: Consolas, monospace;
+}
+
+/* 状态栏顶部渐变发丝线 */
+.statusbar {
+  border-top: 1px solid transparent;
+  border-image: linear-gradient(90deg, rgba(109, 141, 242, 0.5), rgba(154, 111, 240, 0.5), rgba(233, 122, 181, 0.5)) 1;
 }
 
 .modal-fields {
@@ -811,10 +826,10 @@ input[type="range"] {
   position: fixed;
   z-index: 2500;
   min-width: 230px;
-  background: var(--bg-panel);
+  background: #20233a;
   border: 1px solid var(--border);
-  border-radius: 5px;
-  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.5);
+  border-radius: 8px;
+  box-shadow: 0 12px 36px rgba(8, 10, 24, 0.65), 0 0 0 1px rgba(125, 143, 242, 0.08);
   padding: 5px;
   display: flex;
   flex-direction: column;
@@ -832,8 +847,9 @@ input[type="range"] {
 }
 
 .ctx-item:hover:not(:disabled) {
-  background: var(--grad);
+  background: var(--accent-soft);
   color: #fff;
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .ctx-item:disabled {
@@ -894,13 +910,13 @@ input[type="range"] {
   right: 18px;
   bottom: 40px;
   z-index: 3000;
-  background: #111216;
-  border: 1px solid var(--border);
+  background: #20233a;
+  border: 1px solid rgba(125, 143, 242, 0.4);
   color: var(--text);
   padding: 9px 14px;
-  border-radius: 4px;
+  border-radius: 8px;
   font-size: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 8px 24px rgba(8, 10, 24, 0.6);
   animation: toast-in 0.18s ease-out;
   max-width: 420px;
   word-break: break-all;
