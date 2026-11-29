@@ -2348,22 +2348,19 @@ impl eframe::App for App {
         }
 
         if self.show_right {
-            // 作画时右侧面板内容暂停渲染（约 4 帧/秒），画布区域不变
+            // 面板始终渲染（导航缩略图在作画时已暂停，闪烁消除）
             self.frame_count += 1;
-            let render_content = !self.drawing || self.frame_count % 15 == 0;
             let resp = egui::SidePanel::right("panels")
                 .resizable(true)
                 .default_width(self.right_width)
                 .show(ctx, |ui| {
-                    if render_content {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add_space(4.0);
-                                self.right_panels(ui);
-                                ui.add_space(20.0);
-                            });
-                    }
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            self.right_panels(ui);
+                            ui.add_space(20.0);
+                        });
                 });
             let w = resp.response.rect.width();
             if (w - self.right_width).abs() > 1.0 {
