@@ -63,17 +63,34 @@ impl Tool {
 struct View {
     scale: f32,
     off: egui::Vec2,
+    /// 旋转角（弧度），围绕画布区域中心
+    rot: f32,
+    /// 旋转枢轴（屏幕坐标，画布区域中心）
+    pivot: egui::Pos2,
 }
 
 impl View {
     fn doc_to_screen(&self, p: egui::Pos2) -> egui::Pos2 {
-        egui::pos2(p.x * self.scale + self.off.x, p.y * self.scale + self.off.y)
+        let s0 = egui::pos2(p.x * self.scale + self.off.x, p.y * self.scale + self.off.y);
+        let v = s0 - self.pivot;
+        let (s, c) = self.rot.sin_cos();
+        egui::pos2(
+            self.pivot.x + v.x * c - v.y * s,
+            self.pivot.y + v.x * s + v.y * c,
+        )
     }
     fn screen_to_doc(&self, rect: egui::Rect, p: egui::Pos2) -> Option<egui::Pos2> {
         if !rect.contains(p) {
             return None;
         }
-        Some(egui::pos2((p.x - self.off.x) / self.scale, (p.y - self.off.y) / self.scale))
+        let v = p - self.pivot;
+        let (s, c) = self.rot.sin_cos();
+        let r = egui::vec2(v.x * c + v.y * s, -v.x * s + v.y * c);
+        let s0 = self.pivot + r;
+        Some(egui::pos2(
+            (s0.x - self.off.x) / self.scale,
+            (s0.y - self.off.y) / self.scale,
+        ))
     }
     fn fit(doc_w: f32, doc_h: f32, rect: egui::Rect) -> Self {
         let s = ((rect.width() - 40.0) / doc_w).min((rect.height() - 40.0) / doc_h).max(0.02);
@@ -83,6 +100,8 @@ impl View {
                 rect.center().x - doc_w * s * 0.5,
                 rect.center().y - doc_h * s * 0.5,
             ),
+            rot: 0.0,
+            pivot: rect.center(),
         }
     }
     fn zoom_at(&mut self, rect: egui::Rect, p: egui::Pos2, factor: f32) {
@@ -192,6 +211,47 @@ fn paint_gradient(p: &egui::Painter, rect: egui::Rect, top: egui::Color32, botto
     p.add(egui::Shape::mesh(mesh));
 }
 
+/// 旋转绘制纹理（四顶点 + UV 映射）
+fn paint_image_rotated(
+    p: &egui::Painter,
+    tex: egui::TextureId,
+    center: egui::Pos2,
+    half_w: f32,
+    half_h: f32,
+    rot: f32,
+) {
+    let (s, c) = rot.sin_cos();
+    let corner = |dx: f32, dy: f32| {
+        egui::pos2(
+            center.x + dx * c - dy * s,
+            center.y + dx * s + dy * c,
+        )
+    };
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let uvs = [
+        egui::pos2(0.0, 0.0),
+        egui::pos2(1.0, 0.0),
+        egui::pos2(1.0, 1.0),
+        egui::pos2(0.0, 1.0),
+    ];
+    let pts = [
+        corner(-half_w, -half_h),
+        corner(half_w, -half_h),
+        corner(half_w, half_h),
+        corner(-half_w, half_h),
+    ];
+    for i in 0..4 {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pts[i],
+            uv: uvs[i],
+            color: egui::Color32::WHITE,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
+}
+
 /// 数据目录：优先 F:\MENGAYINGData，无 F 盘回退 %LOCALAPPDATA%\MENGAYING
 fn data_dir() -> std::path::PathBuf {
     let f = std::path::PathBuf::from("F:\\MENGAYINGData");
@@ -264,7 +324,7 @@ impl App {
         let eng = Engine::new(1920, 1080, Rgba::WHITE);
         Self {
             eng,
-            view: View { scale: 1.0, off: egui::Vec2::ZERO },
+            view: View { scale: 1.0, off: egui::Vec2::ZERO, rot: 0.0, pivot: egui::Pos2::ZERO },
             tool: Tool::Brush,
             fg: Rgba::BLACK,
             bg: Rgba::WHITE,
@@ -426,7 +486,7 @@ impl App {
         let eng = Engine::new(1920, 1080, Rgba::WHITE);
         *self = App {
             eng,
-            view: View { scale: 0.5, off: egui::Vec2::ZERO },
+            view: View { scale: 0.5, off: egui::Vec2::ZERO, rot: 0.0, pivot: egui::Pos2::ZERO },
             tool: self.tool,
             fg: self.fg,
             bg: self.bg,
@@ -524,7 +584,7 @@ impl App {
                         Some(d) => {
                             self.load_into(d);
                             self.path = Some(p);
-                            self.view = View { scale: 0.5, off: egui::Vec2::ZERO };
+                            self.view = View { scale: 0.5, off: egui::Vec2::ZERO, rot: 0.0, pivot: egui::Pos2::ZERO };
                             self.status = "已打开".to_owned();
                         }
                         None => self.status = "打开失败：格式不支持".to_owned(),
@@ -760,10 +820,20 @@ impl App {
             self.fitted = true;
         }
 
-        // 缩放（滚轮）
+        // 缩放（滚轮）；Shift+滚轮 = 旋转（15°/格）
         if resp.hovered() {
-            let zoom = ui.input(|i| i.zoom_delta());
-            if zoom != 1.0 {
+            let (zoom, scroll, shift) = ui.input(|i| {
+                (i.zoom_delta(), i.smooth_scroll_delta.y, i.modifiers.shift)
+            });
+            if shift && scroll.abs() > 0.5 {
+                self.view.rot += scroll.signum() * std::f32::consts::PI / 12.0;
+                while self.view.rot > std::f32::consts::PI {
+                    self.view.rot -= 2.0 * std::f32::consts::PI;
+                }
+                while self.view.rot < -std::f32::consts::PI {
+                    self.view.rot += 2.0 * std::f32::consts::PI;
+                }
+            } else if zoom != 1.0 {
                 let p = resp.hover_pos().unwrap_or(rect.center());
                 self.view.zoom_at(rect, p, zoom);
             }
@@ -805,21 +875,60 @@ impl App {
                 self.last_upload = std::time::Instant::now();
             }
         }
+        // 旋转枢轴 = 画布区域中心
+        self.view.pivot = rect.center();
+
         if let Some(tex) = &self.tex {
+            let (doc_w, doc_h) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
+            // 未旋转的文档矩形
             let top_left = self.view.doc_to_screen(egui::pos2(0.0, 0.0));
             let bottom_right = self.view.doc_to_screen(egui::pos2(doc_w, doc_h));
             let img_rect = egui::Rect::from_two_pos(top_left, bottom_right);
-            // 画布投影
-            let shadow = img_rect.translate(egui::vec2(2.0, 3.0));
-            ui.painter()
-                .rect_filled(shadow, 6.0, egui::Color32::from_black_alpha(90));
-            // 透明区域棋盘格（裁剪到文档范围，屏幕固定 32px 瓦片）
+            // 旋转后的四角与包围盒
+            let c = img_rect.center();
+            let (s, co) = self.view.rot.sin_cos();
+            let corner = |dx: f32, dy: f32| {
+                egui::pos2(
+                    c.x + dx * co - dy * s,
+                    c.y + dx * s + dy * co,
+                )
+            };
+            let hw = img_rect.width() / 2.0;
+            let hh = img_rect.height() / 2.0;
+            let p0 = corner(-hw, -hh);
+            let p1 = corner(hw, -hh);
+            let p2 = corner(hw, hh);
+            let p3 = corner(-hw, hh);
+            let aabb = egui::Rect::from_min_max(
+                egui::pos2(
+                    p0.x.min(p1.x).min(p2.x).min(p3.x),
+                    p0.y.min(p1.y).min(p2.y).min(p3.y),
+                ),
+                egui::pos2(
+                    p0.x.max(p1.x).max(p2.x).max(p3.x),
+                    p0.y.max(p1.y).max(p2.y).max(p3.y),
+                ),
+            );
+            // 画布投影（旋转四边形 + 偏移）
+            {
+                let mut mesh = egui::Mesh::default();
+                let off = egui::vec2(2.0, 3.0);
+                let sh = egui::Color32::from_black_alpha(90);
+                let pts = [p0 + off, p1 + off, p2 + off, p3 + off];
+                for pt in pts {
+                    mesh.colored_vertex(pt, sh);
+                }
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                ui.painter().add(egui::Shape::mesh(mesh));
+            }
+            // 透明区域棋盘格（旋转包围盒内，裁剪）
             if let Some(ct) = &self.checker_tex {
-                let clipped = ui.painter().with_clip_rect(img_rect);
-                let mut y = img_rect.top().floor();
-                while y < img_rect.bottom() {
-                    let mut x = img_rect.left().floor();
-                    while x < img_rect.right() {
+                let clipped = ui.painter().with_clip_rect(aabb);
+                let mut y = aabb.top().floor();
+                while y < aabb.bottom() {
+                    let mut x = aabb.left().floor();
+                    while x < aabb.right() {
                         let tile = egui::Rect::from_min_size(
                             egui::pos2(x, y),
                             egui::vec2(32.0, 32.0),
@@ -835,14 +944,15 @@ impl App {
                     y += 32.0;
                 }
             }
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(tex.id(), img_rect, uv, egui::Color32::WHITE);
-            ui.painter().rect_stroke(
-                img_rect,
-                6.0,
-                egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92)),
-                egui::StrokeKind::Middle,
-            );
+            // 旋转绘制文档纹理
+            paint_image_rotated(ui.painter(), tex.id(), c, hw, hh, self.view.rot);
+            // 旋转边框
+            let stroke = egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92));
+            let p = ui.painter();
+            p.line_segment([p0, p1], stroke);
+            p.line_segment([p1, p2], stroke);
+            p.line_segment([p2, p3], stroke);
+            p.line_segment([p3, p0], stroke);
         }
 
         let hover = resp.hover_pos().and_then(|p| self.view.screen_to_doc(rect, p));
@@ -1740,7 +1850,7 @@ impl App {
                     ui.close_menu();
                 }
                 if ui.button("实际大小 (Ctrl+1)").clicked() {
-                    self.view = View { scale: 1.0, off: egui::Vec2::ZERO };
+                    self.view = View { scale: 1.0, off: egui::Vec2::ZERO, rot: 0.0, pivot: self.view.pivot };
                     ui.close_menu();
                 }
                 if ui.button("放大 (+)").clicked() {
@@ -1749,6 +1859,17 @@ impl App {
                 }
                 if ui.button("缩小 (-)").clicked() {
                     self.view.scale = (self.view.scale * 0.8).max(0.02);
+                    ui.close_menu();
+                }
+                let mut deg = self.view.rot.to_degrees();
+                if ui
+                    .add(egui::Slider::new(&mut deg, -180.0..=180.0).text("旋转"))
+                    .changed()
+                {
+                    self.view.rot = deg.to_radians();
+                }
+                if ui.button("旋转归零").clicked() {
+                    self.view.rot = 0.0;
                     ui.close_menu();
                 }
                 ui.separator();
@@ -1825,12 +1946,13 @@ impl eframe::App for App {
                     .map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
                     .unwrap_or_else(|| "未命名".to_owned());
                 ui.label(format!(
-                    "{} {}×{} · 图层 {} · 缩放 {:.0}% · {}{}",
+                    "{} {}×{} · 图层 {} · 缩放 {:.0}% · 旋转 {:.0}° · {}{}",
                     name,
                     self.eng.doc.w,
                     self.eng.doc.h,
                     self.eng.doc.layers.len(),
                     self.view.scale * 100.0,
+                    self.view.rot.to_degrees(),
                     if self.dirty { "● " } else { "" },
                     self.status
                 ));
