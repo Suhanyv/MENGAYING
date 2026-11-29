@@ -211,6 +211,7 @@ export default {
   "msg.saved": "已保存：{path}",
   "msg.opened": "已打开：{path}",
   "msg.failed": "操作失败：{err}",
+  "msg.memWarn": "内存占用较高，已自动保存。建议合并部分图层后继续作画。",
   "msg.unsupported": "无法识别的图像格式",
   "msg.confirmNew": "当前文档未保存，仍要新建吗？",
   "clip.copied": "已复制到剪贴板",

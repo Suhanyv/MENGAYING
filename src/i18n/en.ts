@@ -211,6 +211,7 @@ export default {
   "msg.saved": "Saved: {path}",
   "msg.opened": "Opened: {path}",
   "msg.failed": "Failed: {err}",
+  "msg.memWarn": "High memory usage, autosaved. Consider merging layers before continuing.",
   "msg.unsupported": "Unsupported image format",
   "msg.confirmNew": "Unsaved changes will be lost. Continue?",
   "clip.copied": "Copied to clipboard",

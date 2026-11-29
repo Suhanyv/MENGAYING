@@ -47,11 +47,17 @@ fn take_raster(pool: &mut Vec<Raster>, w: u32, h: u32) -> Raster {
     }
 }
 
-/// 归还光栅到复用池（上限 8 个，防止囤积）
+/// 归还光栅到复用池（总预算 160MB，超出丢最旧；兼容 32 位渲染器 2GB 上限）
 fn put_raster(pool: &mut Vec<Raster>, r: Raster) {
-    if pool.len() < 8 && r.w > 0 && r.h > 0 {
-        pool.push(r);
+    if r.w == 0 || r.h == 0 {
+        return;
     }
+    let mut total: usize = pool.iter().map(|x| x.px.len()).sum();
+    while !pool.is_empty() && total + r.px.len() > 160 * 1024 * 1024 {
+        total -= pool[0].px.len();
+        pool.remove(0);
+    }
+    pool.push(r);
 }
 
 /// 确保复合拆分缓存有效（笔迹开始前调用，一次性成本）

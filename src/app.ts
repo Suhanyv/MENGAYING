@@ -555,6 +555,24 @@ export class App implements AppLike {
     this.buildNavThumb();
     this.refreshSelection();
     this.refreshPanels();
+    this.checkMemory();
+  }
+
+  private memWarned = false;
+  /** WASM 内存预警（32 位渲染器上限约 2GB） */
+  private checkMemory(): void {
+    try {
+      const used = this.ex.memory?.buffer.byteLength ?? 0;
+      if (used > 1.4e9 && !this.memWarned) {
+        this.memWarned = true;
+        this.toast(t("msg.memWarn"));
+        void this.autosave();
+      } else if (used < 1.0e9) {
+        this.memWarned = false;
+      }
+    } catch {
+      // 静默
+    }
   }
 
   /** 导航器缩略图（仅在刷新时重建） */
