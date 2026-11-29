@@ -1628,6 +1628,16 @@ impl App {
 }
 
 fn main() -> eframe::Result {
+    // 崩溃诊断：panic 位置写入日志
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!(
+            "panic: {}\n位置: {:?}",
+            info,
+            info.location().map(|l| l.to_string())
+        );
+        let _ = std::fs::write("F:\\temp\\native-panic.log", msg);
+    }));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])

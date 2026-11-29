@@ -1,5 +1,5 @@
-//! 数位板笔输入：子类化窗口过程捕获 WM_POINTER（压力/倾斜）。
-//! 懒安装：首帧起用 FindWindowW 找到主窗口后替换 WNDPROC，消息全部转发。
+//! 数位板笔输入：SetWindowSubclass 叠加窗口过程捕获 WM_POINTER（压力/倾斜）。
+//! 不动原有窗口过程，与 winit/eframe 安全共存。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::Input::Pointer::{
     GetPointerPenInfo, GetPointerType, POINTER_FLAG_INCONTACT, POINTER_PEN_INFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWLP_WNDPROC, PT_PEN, WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP,
+    PT_PEN, WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -38,8 +38,8 @@ static PEN: Mutex<PenState> = Mutex::new(PenState {
     },
     seen: false,
 });
-/// 原窗口过程地址（0 = 未安装）
-static ORIG_PROC: AtomicUsize = AtomicUsize::new(0);
+/// 已安装标记（0=未安装 1=已尝试）
+static INSTALLED: AtomicUsize = AtomicUsize::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -48,67 +48,83 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 动态获取 user32.dll 导出（windows-sys 0.59 移除的遗留 API）
-fn user32_addr(name: &'static [u8]) -> usize {
-    static USER32: AtomicUsize = AtomicUsize::new(0);
-    let mut m = USER32.load(Ordering::Relaxed);
-    if m == 0 {
-        unsafe {
-            let n: Vec<u16> = "user32.dll".encode_utf16().chain(std::iter::once(0)).collect();
-            let h = LoadLibraryW(n.as_ptr());
-            m = h as usize;
-            USER32.store(m, Ordering::Relaxed);
-        }
-    }
+/// 动态获取 dll 导出（windows-sys 0.59 移除的遗留 API）
+fn dll_addr(dll: &str, name: &'static [u8]) -> usize {
     unsafe {
+        let nd: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = LoadLibraryW(nd.as_ptr());
+        if h.is_null() {
+            return 0;
+        }
         let cname = name
             .iter()
             .copied()
             .chain(std::iter::once(0))
             .collect::<Vec<u8>>();
-        GetProcAddress(m as *mut core::ffi::c_void, cname.as_ptr())
-            .map(|f| f as usize)
-            .unwrap_or(0)
+        GetProcAddress(h, cname.as_ptr()).map(|f| f as usize).unwrap_or(0)
     }
 }
 
-unsafe fn call_window_proc(proc_addr: usize, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    type F = unsafe extern "system" fn(usize, HWND, u32, WPARAM, LPARAM) -> LRESULT;
-    let f: F = std::mem::transmute(proc_addr);
-    f(proc_addr, hwnd, msg, w, l)
-}
-
-unsafe extern "system" fn pen_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
-        let pid = w as u32;
-        if (1..0xFFFF).contains(&pid) {
-            let mut t: windows_sys::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE = 0;
-            if GetPointerType(pid, &mut t) != 0 && t == PT_PEN {
-                let mut info: POINTER_PEN_INFO = std::mem::zeroed();
-                if GetPointerPenInfo(pid, &mut info) != 0 {
-                    if let Ok(mut st) = PEN.lock() {
-                        st.sample.pressure = (info.pressure as f32 / 1024.0).clamp(0.0, 1.0);
-                        st.sample.tilt_x = info.tiltX as f32;
-                        st.sample.tilt_y = info.tiltY as f32;
-                        st.sample.in_contact =
-                            (info.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
-                        st.sample.last_ts = now_ms();
-                        st.seen = true;
+/// SUBCLASSPROC：额外两个参数（uIdSubclass, dwRefData）
+unsafe extern "system" fn pen_subclass(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _id: usize,
+    _ref: usize,
+) -> LRESULT {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
+            let pid = w as u32;
+            if (1..0xFFFF).contains(&pid) {
+                let mut t: windows_sys::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE = 0;
+                if GetPointerType(pid, &mut t) != 0 && t == PT_PEN {
+                    let mut info: POINTER_PEN_INFO = std::mem::zeroed();
+                    if GetPointerPenInfo(pid, &mut info) != 0 {
+                        if let Ok(mut st) = PEN.lock() {
+                            st.sample.pressure = (info.pressure as f32 / 1024.0).clamp(0.0, 1.0);
+                            st.sample.tilt_x = info.tiltX as f32;
+                            st.sample.tilt_y = info.tiltY as f32;
+                            st.sample.in_contact =
+                                (info.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+                            st.sample.last_ts = now_ms();
+                            st.seen = true;
+                        }
                     }
                 }
             }
         }
+        // 转发给下一个子类/原窗口过程
+        type D = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+        let def: D = std::mem::transmute(dll_addr("comctl32.dll", b"DefSubclassProc"));
+        if def as usize == 0 {
+            return 0;
+        }
+        def(hwnd, msg, w, l)
+    }));
+    match r {
+        Ok(lr) => lr,
+        Err(p) => {
+            let msg_str = if let Some(s) = p.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = p.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "未知 panic".to_owned()
+            };
+            let _ = std::fs::write(
+                "F:\\temp\\native-panic.log",
+                format!("subclass panic (msg={msg}): {msg_str}"),
+            );
+            0
+        }
     }
-    let orig = ORIG_PROC.load(Ordering::Relaxed);
-    if orig == 0 {
-        return 0;
-    }
-    unsafe { call_window_proc(orig, hwnd, msg, w, l) }
 }
 
-/// 懒安装：找到主窗口后子类化（每帧尝试，直到成功）
+/// 懒安装：找到主窗口后 SetWindowSubclass（每帧尝试直到成功）
 pub fn install() {
-    if ORIG_PROC.load(Ordering::Relaxed) != 0 {
+    if INSTALLED.swap(1, Ordering::Relaxed) != 0 {
         return;
     }
     unsafe {
@@ -117,17 +133,25 @@ pub fn install() {
             .chain(std::iter::once(0))
             .collect();
         type F = unsafe extern "system" fn(*const u16, *const u16) -> HWND;
-        let find: F = std::mem::transmute(user32_addr(b"FindWindowW"));
-        let hwnd = find(std::ptr::null(), title.as_ptr());
-        if hwnd.is_null() {
+        let find: F = std::mem::transmute(dll_addr("user32.dll", b"FindWindowW"));
+        if find as usize == 0 {
             return;
         }
-        type S = unsafe extern "system" fn(HWND, i32, usize) -> usize;
-        let set_long: S = std::mem::transmute(user32_addr(b"SetWindowLongPtrW"));
-        let new_proc = pen_wndproc as *const () as usize;
-        let old = set_long(hwnd, GWLP_WNDPROC, new_proc);
-        if old != 0 {
-            ORIG_PROC.store(old, Ordering::Relaxed);
+        let hwnd = find(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            INSTALLED.store(0, Ordering::Relaxed); // 窗口还没创建，下帧再试
+            return;
+        }
+        // SetWindowSubclass(hwnd, proc, uId, refData) -> BOOL
+        type S = unsafe extern "system" fn(HWND, usize, usize, usize) -> i32;
+        let set_sub: S = std::mem::transmute(dll_addr("comctl32.dll", b"SetWindowSubclass"));
+        if set_sub as usize == 0 {
+            return;
+        }
+        let proc_ptr = pen_subclass as *const () as usize;
+        let ok = set_sub(hwnd, proc_ptr, 1, 0);
+        if ok == 0 {
+            INSTALLED.store(0, Ordering::Relaxed);
         }
     }
 }
