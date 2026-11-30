@@ -160,7 +160,12 @@ pub fn update(pressure: f32, tilt_x: f32, tilt_y: f32, in_contact: bool) {
 }
 
 /// 懒安装：找到主窗口后 SetWindowSubclass（每帧尝试直到成功）
+/// 默认关闭（笔通道在当前数位板驱动下不可用，且窗口过程拦截有启动风险）；
+/// 需要时设置环境变量 MENGAYING_PEN=1 开启。
 pub fn install() {
+    if std::env::var_os("MENGAYING_PEN").is_none() {
+        return;
+    }
     if INSTALLED.swap(1, Ordering::Relaxed) != 0 {
         return;
     }
