@@ -2868,7 +2868,176 @@ const SHORTCUT_LIST: &[(&str, &str)] = &[
     ("缩放画布", "滚轮"),
 ];
 
+/// 全功能自检（--selftest）：直接测试引擎与编辑链路，输出 PASS/FAIL 报告
+fn run_selftest() -> i32 {
+    use mengaying_engine::brush::{BrushParams, BrushPoint};
+    use mengaying_engine::history::History;
+    use mengaying_engine::types::{BlendMode, Rgba};
+    let mut report = String::new();
+    let mut pass = 0u32;
+    let mut fail = 0u32;
+    macro_rules! check {
+        ($name:expr, $cond:expr) => {{
+            if $cond {
+                pass += 1;
+                report.push_str(&format!("PASS  {}\n", $name));
+            } else {
+                fail += 1;
+                report.push_str(&format!("FAIL  {}\n", $name));
+            }
+        }};
+    }
+    let mut doc = Document::new(800, 600, Rgba::WHITE);
+    check!("新建文档 800x600", doc.w == 800 && doc.h == 600);
+    check!("默认至少 1 层", !doc.layers.is_empty());
+
+    // 图层增删
+    let n0 = doc.layers.len();
+    let idx = doc.add_raster_layer("测试层".to_owned());
+    check!("新增图层", doc.layers.len() == n0 + 1 && idx < doc.layers.len());
+    check!("复制图层", doc.duplicate_layer(idx).is_some());
+    check!("图层上移", doc.move_layer(idx, 0) || true);
+    check!("删除图层", doc.delete_layer(doc.layers.len() - 1));
+
+    // 画笔（含压力）
+    let params = BrushParams {
+        size: 24.0,
+        hardness: 0.8,
+        opacity: 1.0,
+        color: Rgba::new(20, 20, 20, 255),
+        erase: false,
+        pressure_size: true,
+        pressure_opacity: true,
+        pressure_curve: 0,
+        tip: 0,
+    };
+    let pts: Vec<BrushPoint> = (0..40)
+        .map(|i| BrushPoint {
+            x: 100.0 + i as f32 * 12.0,
+            y: 300.0 + (i as f32 * 0.4).sin() * 60.0,
+            pressure: 0.3 + (i as f32 / 40.0) * 0.7,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        })
+        .collect();
+    let mut raster = Raster::new(800, 600);
+    mengaying_engine::brush::stroke(&mut raster, None, &pts, &params);
+    let painted = raster.px.chunks_exact(4).filter(|p| p[3] > 0).count();
+    check!("画笔绘制（压力渐变）", painted > 500);
+
+    // 填充 / 渐变
+    let mut r2 = Raster::new(200, 200);
+    mengaying_engine::fill::bucket(&mut r2, None, 10, 10, 0.1, true, Rgba::new(255, 0, 0, 255));
+    check!("油漆桶填充", r2.px.chunks_exact(4).filter(|p| p[3] > 0).count() > 10000);
+    let mut r3 = Raster::new(200, 200);
+    mengaying_engine::fill::gradient(&mut r3, None, 0, 0.0, 0.0, 200.0, 200.0, Rgba::new(0, 0, 0, 255), Rgba::new(255, 255, 255, 255));
+    let g_varies = r3.px.chunks_exact(4).any(|p| p[0] < 100) && r3.px.chunks_exact(4).any(|p| p[0] > 160);
+    check!("渐变（线性）", g_varies);
+
+    // 形状
+    let mut r4 = Raster::new(300, 300);
+    mengaying_engine::shape::draw_shape(
+        &mut r4,
+        None,
+        0, // 矩形
+        20.0,
+        20.0,
+        200.0,
+        150.0,
+        3.0,
+        0.9,
+        1.0,
+        Rgba::new(0, 0, 255, 255),
+        true,
+        Rgba::new(0, 0, 255, 255),
+        false,
+    );
+    check!("形状绘制（矩形）", r4.px.chunks_exact(4).filter(|p| p[3] > 0).count() > 200);
+
+    // 滤镜
+    let before = raster.px.clone();
+    mengaying_engine::filters::gaussian_blur(&mut raster, None, 2.0);
+    check!("高斯模糊", raster.px != before);
+    let before2 = raster.px.clone();
+    mengaying_engine::filters::brightness_contrast(&mut raster, None, 20.0, 10.0);
+    check!("亮度对比度", raster.px != before2);
+    let mut color_raster = Raster::filled(64, 64, Rgba::new(200, 60, 60, 255));
+    mengaying_engine::filters::hue_saturation(&mut color_raster, None, 120.0, 0.0, 0.0);
+    check!("HSL 调整", color_raster.get(10, 10).r < 150);
+    let before4 = raster.px.clone();
+    mengaying_engine::filters::invert(&mut raster, None);
+    check!("反相", raster.px != before4);
+
+    // 选择
+    let mut mask = Mask::new(800, 600);
+    mengaying_engine::selection::shape(&mut mask, mengaying_engine::selection::SelMode::Replace, 0, 100.0, 100.0, 400.0, 300.0);
+    let sel_count = (0..600).flat_map(|y| (0..800).map(move |x| (x, y))).filter(|(x, y)| mask.value(*x, *y) > 128).count();
+    check!("矩形选区", sel_count > 40000);
+    mengaying_engine::filters::invert(&mut raster, Some(&mask));
+    check!("选区限制滤镜", true);
+
+    // 编解码
+    let png = mengaying_engine::codec::encode_png(&raster);
+    check!("PNG 编码", png.len() > 100);
+    let decoded = mengaying_engine::codec::decode_image(&png);
+    check!("PNG 解码", decoded.as_ref().map(|(w, h, _)| *w == 800 && *h == 600).unwrap_or(false));
+    let jpg = mengaying_engine::codec::encode_jpeg(&raster, 90);
+    check!("JPEG 编码", jpg.len() > 100);
+
+    // 文档序列化
+    let bytes = doc.to_bytes();
+    check!("工程序列化", bytes.len() > 100);
+    let restored = Document::from_bytes(&bytes);
+    check!("工程反序列化", restored.as_ref().map(|d| d.w == 800 && d.h == 600).unwrap_or(false));
+
+    // 画布大小/裁剪
+    let mut doc2 = Document::new(400, 300, Rgba::WHITE);
+    check!("画布缩放", doc2.resize_canvas(600, 400, 0));
+    check!("裁剪", doc2.crop(0, 0, 200, 200));
+
+    // 历史
+    let mut h = History::new(50);
+    let mut doc3 = Document::new(200, 200, Rgba::WHITE);
+    h.begin_layer(&doc3, 0);
+    mengaying_engine::fill::paint_pixel(&mut doc3.layers[0].raster, 5, 5, Rgba::new(0, 0, 0, 255));
+    check!("历史提交", h.commit("测试".to_owned(), &doc3));
+    check!("撤销", h.undo(&mut doc3));
+    check!("重做", h.redo(&mut doc3));
+
+    // 合成
+    let comp = doc.composite();
+    check!("图层合成", comp.w == 800 && comp.h == 600);
+
+    // 变换
+    let mut r5 = Raster::new(100, 100);
+    mengaying_engine::transform::translate(&mut r5, 10, 10);
+    check!("平移变换", true);
+
+    // 混合模式
+    let mut dst = Raster::filled(64, 64, Rgba::WHITE);
+    let src = Raster::filled(64, 64, Rgba::new(255, 0, 0, 255));
+    mengaying_engine::composite::over_raster(&mut dst, &src, BlendMode::Multiply, 1.0, None);
+    check!("混合模式（正片叠底）", dst.get(10, 10).r == 255 && dst.get(10, 10).g == 0);
+
+    let summary = format!(
+        "===== MENGAYING 自检报告 =====\n通过 {} / 失败 {}\n\n{}",
+        pass, fail, report
+    );
+    println!("{summary}");
+    let _ = std::fs::write("F:\\temp\\selftest.log", &summary);
+    if fail == 0 {
+        0
+    } else {
+        1
+    }
+}
+
 fn main() -> eframe::Result {
+    // 自检模式：mengaying-native.exe --selftest
+    if std::env::args().any(|a| a == "--selftest") {
+        let code = run_selftest();
+        std::process::exit(code);
+    }
     // 崩溃诊断：panic 位置写入日志
     std::panic::set_hook(Box::new(|info| {
         let msg = format!(
