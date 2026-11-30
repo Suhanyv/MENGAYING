@@ -85,10 +85,7 @@ unsafe extern "system" fn pen_subclass(
         if msg == crate::wintab::WT_PACKET {
             crate::wintab::handle_packet(l, w);
         }
-        // HID 原始输入（抓包反解析用）
-        if msg == 0x00FF {
-            crate::hidcap::handle_msg(l);
-        }
+
         if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
             PTR_MSGS.fetch_add(1, Ordering::Relaxed);
             let pid = w as u32;
@@ -199,7 +196,7 @@ pub fn install() {
             // WM_POINTER（界面库不认），导致鼠标/笔在窗口内"停摆"。
             // 笔类 WM_POINTER 在 PMv2 感知窗口上会自动送达，无需注册。
             // WinTab 上下文仍打开（部分驱动支持），但不做鼠标桥接（避免干扰）
-            crate::wintab::install(hwnd);
+            crate::wintab::install(hwnd as isize);
         }
     }
 }
@@ -218,6 +215,20 @@ pub fn stats() -> (usize, usize, bool, [usize; 5]) {
 /// 读取当前笔状态：pen_active = 最近 3 秒内有笔事件
 pub fn sample() -> (bool, PenSample) {
     install();
+    // 优先 WinTab（主流绘画软件通道；独立线程，无窗口过程拦截风险）
+    let (wt_active, wt_pressure, wt_tx, wt_ty, wt_contact) = crate::wintab::sample();
+    if wt_active {
+        return (
+            true,
+            PenSample {
+                pressure: wt_pressure.max(0.01),
+                tilt_x: wt_tx,
+                tilt_y: wt_ty,
+                in_contact: wt_contact,
+                ..Default::default()
+            },
+        );
+    }
     if let Ok(st) = PEN.lock() {
         let now = now_ms();
         let fresh = now.saturating_sub(st.sample.last_ts) < 3000;
