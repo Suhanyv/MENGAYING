@@ -413,6 +413,16 @@ fn data_dir() -> std::path::PathBuf {
     d
 }
 
+/// 启动日志（诊断启动闪退：记录程序走到哪一步）
+fn startup_log(msg: &str) {
+    use std::io::Write;
+    let p = data_dir().join("startup.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let ts = chrono_like_ts();
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // 中文字体
@@ -2396,6 +2406,12 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
+        self.frame_count += 1;
+        if self.frame_count == 1 {
+            startup_log("首帧渲染");
+        } else if self.frame_count == 60 {
+            startup_log("60 帧稳定");
+        }
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
             self.menu(ui);
         });
@@ -2412,7 +2428,6 @@ impl eframe::App for App {
 
         if self.show_right {
             // 面板始终渲染（导航缩略图在作画时已暂停，闪烁消除）
-            self.frame_count += 1;
             let resp = egui::SidePanel::right("panels")
                 .resizable(true)
                 .default_width(self.right_width)
@@ -2512,8 +2527,10 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(20));
 
-        // 压感诊断日志（每 5 秒）
-        if now.duration_since(self.last_penlog) > std::time::Duration::from_secs(5) {
+        // 压感诊断日志（仅 MENGAYING_DEBUG=1 时开启）
+        if std::env::var_os("MENGAYING_DEBUG").is_some()
+            && now.duration_since(self.last_penlog) > std::time::Duration::from_secs(5)
+        {
             self.last_penlog = now;
             let (pm, penm, inst, types) = pen::stats();
             let (wt_open, wt_pkts) = wintab::stats();
@@ -2540,8 +2557,10 @@ impl eframe::App for App {
         }
         self.last_frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         self.perf_max_ms = self.perf_max_ms.max(self.last_frame_ms);
-        // 每 3 秒写性能日志
-        if self.perf_log_t.elapsed() > std::time::Duration::from_secs(3) {
+        // 每 3 秒写性能日志（仅 MENGAYING_DEBUG=1 时开启）
+        if std::env::var_os("MENGAYING_DEBUG").is_some()
+            && self.perf_log_t.elapsed() > std::time::Duration::from_secs(3)
+        {
             self.perf_log_t = std::time::Instant::now();
             let _ = std::fs::write(
                 "F:\\temp\\native-layers.log",
