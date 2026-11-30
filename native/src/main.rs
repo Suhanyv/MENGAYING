@@ -10,7 +10,6 @@ mod pen;
 mod text;
 mod theme;
 mod wintab;
-mod hidcap;
 
 use eframe::egui;
 use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
@@ -218,6 +217,7 @@ struct App {
     perf_max_ms: f32,
     perf_log_t: std::time::Instant,
     split_rebuild_ms: f32,
+    #[allow(dead_code)]
     region_loop_ms: f32,
     copy_ms: f32,
     blend_ms: f32,
@@ -306,7 +306,7 @@ fn draw_doc_base(
         }
     }
     // 旋转边框
-    let stroke = egui::Stroke::new(1.2, egui::Color32::from_rgb(64, 70, 92));
+    let stroke = egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(64, 70, 92));
     let p = ui.painter();
     p.line_segment([p0, p1], stroke);
     p.line_segment([p1, p2], stroke);
@@ -353,47 +353,6 @@ fn draw_doc(
     draw_doc_quad(ui, view, tex, doc_w, doc_h);
 }
 
-/// 旋转绘制纹理（四顶点 + UV 映射）
-fn paint_image_rotated(
-    p: &egui::Painter,
-    tex: egui::TextureId,
-    center: egui::Pos2,
-    half_w: f32,
-    half_h: f32,
-    rot: f32,
-) {
-    let (s, c) = rot.sin_cos();
-    let corner = |dx: f32, dy: f32| {
-        egui::pos2(
-            center.x + dx * c - dy * s,
-            center.y + dx * s + dy * c,
-        )
-    };
-    let mut mesh = egui::Mesh::with_texture(tex);
-    let uvs = [
-        egui::pos2(0.0, 0.0),
-        egui::pos2(1.0, 0.0),
-        egui::pos2(1.0, 1.0),
-        egui::pos2(0.0, 1.0),
-    ];
-    let pts = [
-        corner(-half_w, -half_h),
-        corner(half_w, -half_h),
-        corner(half_w, half_h),
-        corner(-half_w, half_h),
-    ];
-    for i in 0..4 {
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: pts[i],
-            uv: uvs[i],
-            color: egui::Color32::WHITE,
-        });
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    p.add(egui::Shape::mesh(mesh));
-}
-
 /// 数据目录：优先 F:\MENGAYINGData，无 F 盘回退 %LOCALAPPDATA%\MENGAYING
 fn data_dir() -> std::path::PathBuf {
     let f = std::path::PathBuf::from("F:\\MENGAYINGData");
@@ -425,6 +384,8 @@ fn startup_log(msg: &str) {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // 启动 WinTab 笔输入线程（独立线程 + 隐藏窗口，参考 Krita/GIMP 做法）
+        wintab::install(0);
         // 中文字体
         let mut fonts = egui::FontDefinitions::default();
         let mut loaded = false;
@@ -1280,6 +1241,11 @@ impl App {
                 while self.view.rot < -std::f32::consts::PI {
                     self.view.rot += 2.0 * std::f32::consts::PI;
                 }
+            } else if scroll.abs() > 0.5 {
+                // 普通滚轮 = 缩放（每格约 1.2 倍）
+                let p = resp.hover_pos().unwrap_or(rect.center());
+                let factor = (scroll * 0.0015).exp();
+                self.view.zoom_at(rect, p, factor);
             } else if zoom != 1.0 {
                 let p = resp.hover_pos().unwrap_or(rect.center());
                 self.view.zoom_at(rect, p, zoom);
@@ -1422,7 +1388,7 @@ impl App {
             if let Some(p) = hover {
                 let r = (self.brush_size * 0.5 * self.view.scale).max(2.0);
                 let c = self.view.doc_to_screen(p);
-                ui.painter().circle_stroke(c, r, egui::Stroke::new(1.0, egui::Color32::WHITE));
+                ui.painter().circle_stroke(c, r, egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
             }
         }
 
@@ -1507,7 +1473,7 @@ impl App {
                 ui.painter().rect_stroke(
                     r,
                     0.0,
-                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
                     egui::StrokeKind::Middle,
                 );
             }
@@ -1557,7 +1523,7 @@ impl App {
             if let (Some(a), Some(b)) = (self.drag_start, self.drag_cur) {
                 let sa = self.view.doc_to_screen(a);
                 let sb = self.view.doc_to_screen(b);
-                let stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+                let stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
                 match self.shape_kind {
                     0 => {
                         ui.painter().line_segment([sa, sb], stroke);
@@ -1611,7 +1577,7 @@ impl App {
             if let (Some(a), Some(b)) = (self.drag_start, self.drag_cur) {
                 ui.painter().line_segment(
                     [self.view.doc_to_screen(a), self.view.doc_to_screen(b)],
-                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
                 );
             }
         }
@@ -1638,7 +1604,7 @@ impl App {
             }
             if let Some(p) = hover {
                 let c = self.view.doc_to_screen(p);
-                let s = egui::Stroke::new(1.0, egui::Color32::WHITE);
+                let s = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
                 ui.painter().line_segment([c + egui::vec2(-7.0, 0.0), c + egui::vec2(7.0, 0.0)], s);
                 ui.painter().line_segment([c + egui::vec2(0.0, -7.0), c + egui::vec2(0.0, 7.0)], s);
             }
@@ -1821,7 +1787,7 @@ impl App {
                     egui::Color32::TRANSPARENT
                 })
                 .stroke(egui::Stroke::new(
-                    1.0,
+                    1.0_f32,
                     if sel {
                         theme::accent_light(&self.theme)
                     } else {
@@ -2127,7 +2093,7 @@ impl App {
                     painter.rect_stroke(
                         egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh)),
                         0.0,
-                        egui::Stroke::new(1.5, egui::Color32::from_rgb(245, 110, 170)),
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(245, 110, 170)),
                         egui::StrokeKind::Middle,
                     );
                 }
@@ -2826,6 +2792,12 @@ impl App {
         }
 
         // 应用内确认框（egui 模态，不阻塞消息循环）
+        if self.confirm.is_some() {
+            // Esc 关闭确认框
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.confirm = None;
+            }
+        }
         if self.confirm.is_some() {
             let is_new = matches!(self.confirm, Some(Confirm::NewDoc));
             let mut do_yes = false;
