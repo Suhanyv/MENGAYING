@@ -13,6 +13,9 @@ const PAYLOAD: &[u8] = include_bytes!(concat!(
 
 const APP_EXE: &str = "MENGAYING.exe";
 
+/// 使用说明（安装时一并释放）
+const USAGE: &str = include_str!("../assets/使用说明.txt");
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Welcome,
@@ -61,11 +64,19 @@ impl Installer {
             return;
         }
         self.progress = 0.75;
-        // 桌面快捷方式
+        // 使用说明
+        let _ = std::fs::write(dest.join("使用说明.txt"), USAGE);
+        // 桌面快捷方式 + 开始菜单快捷方式
         let target = exe.display().to_string();
         let workdir = dest.display().to_string();
         let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\MENGAYING 原生版.lnk'); $s.TargetPath='{target}'; $s.WorkingDirectory='{workdir}'; $s.IconLocation='{target},0'; $s.Description='MENGAYING 绘画软件'; $s.Save()"
+            "$sh=New-Object -ComObject WScript.Shell; \
+             $s=$sh.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\MENGAYING 原生版.lnk'); \
+             $s.TargetPath='{target}'; $s.WorkingDirectory='{workdir}'; $s.IconLocation='{target},0'; $s.Description='MENGAYING 绘画软件'; $s.Save(); \
+             $sm=[Environment]::GetFolderPath('Programs')+'\\MENGAYING'; \
+             if (-not (Test-Path $sm)) {{ New-Item -ItemType Directory -Path $sm | Out-Null }}; \
+             $s2=$sh.CreateShortcut($sm+'\\MENGAYING.lnk'); \
+             $s2.TargetPath='{target}'; $s2.WorkingDirectory='{workdir}'; $s2.IconLocation='{target},0'; $s2.Save()"
         );
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
@@ -177,7 +188,7 @@ impl eframe::App for Installer {
                         ui.label(egui::RichText::new("✔ 安装完成！").size(18.0));
                         ui.add_space(8.0);
                         ui.label(format!("程序位置：{}", self.installed_exe.display()));
-                        ui.label("桌面已创建快捷方式「MENGAYING 原生版」");
+                        ui.label("已创建：桌面快捷方式、开始菜单快捷方式、使用说明、卸载程序");
                         ui.label("卸载：运行安装目录中的「卸载 MENGAYING.cmd」");
                         ui.add_space(10.0);
                         ui.checkbox(&mut self.launch_after, "立即启动 MENGAYING");
