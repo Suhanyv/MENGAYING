@@ -41,6 +41,11 @@ static IN_CONTACT: AtomicBool = AtomicBool::new(false);
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
 static MAX_PRESSURE: AtomicU32 = AtomicU32::new(1024);
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// 最近包里的屏幕坐标（调试用）
+static POS_X: AtomicU32 = AtomicU32::new(0);
+static POS_Y: AtomicU32 = AtomicU32::new(0);
+static LAST_DOWN: AtomicBool = AtomicBool::new(false);
+static BRIDGE: AtomicBool = AtomicBool::new(true);
 
 /// LOGCONTEXT（必须默认对齐，按 wintab.h 字段顺序）
 #[repr(C)]
@@ -140,8 +145,74 @@ fn on_packet(ctx: isize, id: u32) {
     TILT_X_BITS.store(tx.to_bits(), Ordering::Relaxed);
     TILT_Y_BITS.store(ty.to_bits(), Ordering::Relaxed);
     // 笔尖按下 = PK_BUTTONS bit0
-    IN_CONTACT.store((pkt.buttons & 0x01) != 0 || pressure > 0.02, Ordering::Relaxed);
+    let down = (pkt.buttons & 0x01) != 0;
+    IN_CONTACT.store(down || pressure > 0.02, Ordering::Relaxed);
     LAST_MS.store(now_ms(), Ordering::Relaxed);
+    POS_X.store(pkt.x, Ordering::Relaxed);
+    POS_Y.store(pkt.y, Ordering::Relaxed);
+
+    // 位置/按键桥接：手绘模式下驱动不移动系统光标，由 WinTab 包驱动光标与点击
+    if BRIDGE.load(Ordering::Relaxed) {
+        set_cursor_pos(pkt.x as i32, pkt.y as i32);
+        let was = LAST_DOWN.swap(down, Ordering::Relaxed);
+        if down != was {
+            mouse_event(if down { 0x0002 } else { 0x0004 });
+        }
+    }
+}
+
+/// 调用 user32 函数（动态加载）
+fn user32_call(name: &'static [u8], args_kind: u8) -> usize {
+    let _ = args_kind;
+    unsafe {
+        let lib = LoadLibraryA(b"user32.dll\0".as_ptr());
+        if lib.is_null() {
+            return 0;
+        }
+        GetProcAddress(lib, name.as_ptr())
+            .map(|f| f as usize)
+            .unwrap_or(0)
+    }
+}
+
+fn set_cursor_pos(x: i32, y: i32) {
+    type F = unsafe extern "system" fn(i32, i32) -> i32;
+    static P: OnceLock<usize> = OnceLock::new();
+    let p = *P.get_or_init(|| user32_call(b"SetCursorPos\0", 0));
+    if p == 0 {
+        return;
+    }
+    let f: F = unsafe { std::mem::transmute(p) };
+    unsafe {
+        f(x, y);
+    }
+}
+
+fn mouse_event(flags: u32) {
+    type F = unsafe extern "system" fn(u32, i32, i32, u32, usize);
+    static P: OnceLock<usize> = OnceLock::new();
+    let p = *P.get_or_init(|| user32_call(b"mouse_event\0", 0));
+    if p == 0 {
+        return;
+    }
+    let f: F = unsafe { std::mem::transmute(p) };
+    unsafe {
+        f(flags, 0, 0, 0, 0);
+    }
+}
+
+/// 桥接开关（调试用）
+pub fn set_bridge(on: bool) {
+    BRIDGE.store(on, Ordering::Relaxed);
+}
+
+/// (最近包的 x, y, 是否按下)
+pub fn last_pos() -> (u32, u32, bool) {
+    (
+        POS_X.load(Ordering::Relaxed),
+        POS_Y.load(Ordering::Relaxed),
+        LAST_DOWN.load(Ordering::Relaxed),
+    )
 }
 
 /// 启动 WinTab 线程（幂等）
