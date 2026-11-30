@@ -1,211 +1,356 @@
-//! WinTab 协议数位板支持（国产驱动常用；Windows Ink 未开启时 WM_POINTER 不送达）。
-//! 通过窗口消息 WT_PACKET 读取压力/倾斜，与 WM_POINTER 双通道并存。
+//! WinTab 数位板输入（参考 Krita / GIMP / Photoshop 的实现方式）：
+//! 独立线程创建隐藏窗口 + 消息泵，WTOpen 后由 WT_PACKET 驱动，
+//! 压力/倾斜/接触写入原子变量，主线程通过 sample() 读取。
+//!
+//! 关键点（旧实现的两个致命错误已修正）：
+//! 1. PK_* 位值必须用 wintab.h 的标准小位值（PK_BUTTONS=0x40, PK_X=0x80,
+//!    PK_Y=0x100, PK_NORMAL_PRESSURE=0x400, PK_ORIENTATION=0x1000）
+//! 2. LOGCONTEXT 必须使用默认对齐（repr(C) 无 pack），x64 下 HWND 在偏移 56
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
-/// WT_PACKET = WM_USER + WT_DEFBASE(0x7FF0)
-pub const WT_PACKET: u32 = 0x400 + 0x7FF0;
+// ---- wintab.h 标准位值 ----
+const PK_CURSOR: u32 = 0x0020;
+const PK_BUTTONS: u32 = 0x0040;
+const PK_X: u32 = 0x0080;
+const PK_Y: u32 = 0x0100;
+const PK_NORMAL_PRESSURE: u32 = 0x0400;
+const PK_ORIENTATION: u32 = 0x1000;
 
 const CXO_SYSTEM: u32 = 0x8000;
 const CXO_MESSAGES: u32 = 0x0004;
-const PK_BUTTONS: u32 = 0x0008_0000;
-const PK_X: u32 = 0x0100_0000;
-const PK_Y: u32 = 0x0200_0000;
-const PK_NORMAL_PRESSURE: u32 = 0x0800_0000;
-const PK_ORIENTATION: u32 = 0x2000_0000;
 const WT_DEFBASE: u32 = 0x7FF0;
 
-/// pktdef.h LOGCONTEXT（pack(1)）
-#[repr(C, packed)]
+
+/// WT_PACKET 消息值（MsgBase + 0）
+pub const WT_PACKET: u32 = 0x400 + WT_DEFBASE;
+const WT_PROXIMITY: u32 = 0x400 + WT_DEFBASE + 1;
+
+/// 打开结果：0=未尝试 1=成功 2=WTInfoA 失败 3=WTOpen 失败 4=函数缺失
+pub static OPEN_RESULT: AtomicUsize = AtomicUsize::new(0);
+
+static PKT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PROXIMITY: AtomicBool = AtomicBool::new(false);
+static PRESSURE_BITS: AtomicU32 = AtomicU32::new(0);
+static TILT_X_BITS: AtomicU32 = AtomicU32::new(0);
+static TILT_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static IN_CONTACT: AtomicBool = AtomicBool::new(false);
+static LAST_MS: AtomicU64 = AtomicU64::new(0);
+static MAX_PRESSURE: AtomicU32 = AtomicU32::new(1024);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// LOGCONTEXT（必须默认对齐，按 wintab.h 字段顺序）
+#[repr(C)]
 struct LogContext {
     name: [u8; 40],
     options: u32,
     status: u32,
     locks: u32,
     msg_base: u32,
-    device: u32,
+    device: isize,
     pkt_rate: u32,
     pkt_data: u32,
     pkt_mode: u32,
     move_mask: u32,
     btn_dn_mask: u32,
     btn_up_mask: u32,
-    in_org_x: i32,
-    in_org_y: i32,
-    in_ext_x: i32,
-    in_ext_y: i32,
-    out_org_x: i32,
-    out_org_y: i32,
-    out_ext_x: i32,
-    out_ext_y: i32,
+    in_org: [i32; 3],
+    in_ext: [i32; 3],
+    out_org: [i32; 3],
+    out_ext: [i32; 3],
+    sens: [u32; 3],
+    sys_mode: i32,
+    sys_org: [i32; 2],
+    sys_ext: [i32; 2],
+    sys_sens: [u32; 2],
 }
 
-/// 按 lcPktData 位序排列：BUTTONS, X, Y, NORMAL_PRESSURE, ORIENTATION
-#[repr(C, packed)]
-struct Orientation {
-    azimuth: i32,
-    altitude: i32,
-    twist: i32,
-}
 
-#[repr(C, packed)]
+
+/// 数据包（字段顺序必须按 PK 位值升序排列）
+#[repr(C)]
 struct Packet {
+    cursor: u32,
     buttons: u32,
     x: u32,
     y: u32,
     pressure: u32,
-    orientation: Orientation,
+    orientation: [i32; 3],
 }
 
-static OPENED: AtomicBool = AtomicBool::new(false);
-static PKT_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// 打开结果：0=未尝试 1=成功 2=WTInfoA 失败(无 WinTab) 3=WTOpen 失败 4=函数缺失
-pub static OPEN_RESULT: AtomicUsize = AtomicUsize::new(0);
-/// 坐标映射（in_org/in_ext → out_org/out_ext，用于笔位置桥接）
-static MAP: Mutex<Option<[i64; 8]>> = Mutex::new(None);
-static LAST_BUTTONS: AtomicUsize = AtomicUsize::new(0);
+// ---- 动态函数表 ----
+type WtInfoA = unsafe extern "system" fn(u32, u32, *mut core::ffi::c_void) -> u32;
+type WtOpenA = unsafe extern "system" fn(isize, *mut LogContext, i32) -> isize;
+type WtPacket = unsafe extern "system" fn(isize, u32, *mut core::ffi::c_void) -> i32;
 
-fn wintab_addr(name: &'static [u8]) -> usize {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    unsafe {
-        let nd: Vec<u16> = "wintab32.dll"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let h = LoadLibraryW(nd.as_ptr());
+struct Api {
+    info: WtInfoA,
+    open: WtOpenA,
+    packet: WtPacket,
+}
+
+fn api() -> &'static Option<Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let h = LoadLibraryA(b"wintab32.dll\0".as_ptr());
         if h.is_null() {
-            return 0;
+            return None;
         }
-        let cname = name
-            .iter()
-            .copied()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u8>>();
-        GetProcAddress(h, cname.as_ptr()).map(|f| f as usize).unwrap_or(0)
-    }
+        let info = GetProcAddress(h, b"WTInfoA\0".as_ptr());
+        let open = GetProcAddress(h, b"WTOpenA\0".as_ptr());
+        let packet = GetProcAddress(h, b"WTPacket\0".as_ptr());
+        match (info, open, packet) {
+            (Some(i), Some(o), Some(p)) => Some(Api {
+                info: std::mem::transmute(i),
+                open: std::mem::transmute(o),
+                packet: std::mem::transmute(p),
+            }),
+            _ => None,
+        }
+    })
 }
 
-/// 安装：查询默认上下文并打开（系统光标模式 + 消息模式）
-pub fn install(hwnd: HWND) {
-    if OPENED.load(Ordering::Relaxed) || OPEN_RESULT.load(Ordering::Relaxed) != 0 {
-        return;
-    }
-    let mut lc: LogContext = unsafe { std::mem::zeroed() };
-    // WTInfoA(0, 0, &lc) 填充默认值
-    type I = unsafe extern "system" fn(u32, u32, *mut core::ffi::c_void) -> u32;
-    let wt_info: I = unsafe { std::mem::transmute(wintab_addr(b"WTInfoA")) };
-    if wt_info as usize == 0 {
-        OPEN_RESULT.store(4, Ordering::Relaxed);
-        return;
-    }
-    let ok = unsafe { wt_info(0, 0, &mut lc as *mut _ as *mut _) };
-    if ok == 0 {
-        OPEN_RESULT.store(2, Ordering::Relaxed);
-        return; // 未安装 WinTab 驱动
-    }
-    lc.options |= CXO_SYSTEM | CXO_MESSAGES;
-    lc.msg_base = WT_DEFBASE;
-    lc.pkt_data = PK_BUTTONS | PK_X | PK_Y | PK_NORMAL_PRESSURE | PK_ORIENTATION;
-    lc.move_mask = PK_X | PK_Y;
-    lc.pkt_rate = 0;
-    // 保存坐标映射（板面 → 屏幕）
-    if let Ok(mut m) = MAP.lock() {
-        *m = Some([
-            lc.in_org_x as i64,
-            lc.in_org_y as i64,
-            lc.in_ext_x as i64,
-            lc.in_ext_y as i64,
-            lc.out_org_x as i64,
-            lc.out_org_y as i64,
-            lc.out_ext_x as i64,
-            lc.out_ext_y as i64,
-        ]);
-    }
-    type O = unsafe extern "system" fn(HWND, *const core::ffi::c_void, i32) -> isize;
-    let wt_open: O = unsafe { std::mem::transmute(wintab_addr(b"WTOpenA")) };
-    if wt_open as usize == 0 {
-        OPEN_RESULT.store(4, Ordering::Relaxed);
-        return;
-    }
-    let hctx = unsafe { wt_open(hwnd, &lc as *const _ as *const _, 1) };
-    if hctx != 0 {
-        OPENED.store(true, Ordering::Relaxed);
-        OPEN_RESULT.store(1, Ordering::Relaxed);
-    } else {
-        OPEN_RESULT.store(3, Ordering::Relaxed);
-    }
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
-/// 处理 WT_PACKET 消息：l = HCTX，w = 序列号
-pub fn handle_packet(l: LPARAM, w: WPARAM) {
-    if !OPENED.load(Ordering::Relaxed) {
-        return;
-    }
-    type F = unsafe extern "system" fn(isize, u32, *mut core::ffi::c_void) -> i32;
-    let wt_packet: F = unsafe { std::mem::transmute(wintab_addr(b"WTPacket")) };
-    if wt_packet as usize == 0 {
-        return;
-    }
+/// 处理一个 WT_PACKET（消息泵线程内调用）
+fn on_packet(ctx: isize, id: u32) {
+    let Some(a) = api().as_ref() else { return };
     let mut pkt: Packet = unsafe { std::mem::zeroed() };
-    let ok = unsafe { wt_packet(l as isize, w as u32, &mut pkt as *mut _ as *mut _) };
+    let ok = unsafe { (a.packet)(ctx, id, &mut pkt as *mut Packet as *mut _) };
     if ok == 0 {
         return;
     }
     PKT_COUNT.fetch_add(1, Ordering::Relaxed);
-    let pressure = (pkt.pressure as f32 / 1024.0).clamp(0.0, 1.0);
-    let az_deg = pkt.orientation.azimuth as f32 / 10.0;
-    let alt_deg = pkt.orientation.altitude as f32 / 10.0;
-    let elev = (90.0 - alt_deg).clamp(-60.0, 60.0);
-    let tx = az_deg.to_radians().sin() * elev;
-    let ty = az_deg.to_radians().cos() * elev;
-    crate::pen::update(pressure, tx.clamp(-90.0, 90.0), ty.clamp(-90.0, 90.0), true);
-
-    // 笔位置桥接：暂时禁用（鼠标事件合成会干扰界面输入，等驱动确认支持后再启用）
-    let _ = (pkt.x, pkt.y, pkt.buttons);
+    let max = MAX_PRESSURE.load(Ordering::Relaxed).max(1) as f32;
+    let pressure = (pkt.pressure as f32 / max).clamp(0.0, 1.0);
+    let az = pkt.orientation[0] as f32 / 10.0;
+    let alt = pkt.orientation[1] as f32 / 10.0;
+    let elev = (90.0 - alt).clamp(-60.0, 60.0);
+    let tx = (az.to_radians().sin() * elev).clamp(-90.0, 90.0);
+    let ty = (az.to_radians().cos() * elev).clamp(-90.0, 90.0);
+    PRESSURE_BITS.store(pressure.to_bits(), Ordering::Relaxed);
+    TILT_X_BITS.store(tx.to_bits(), Ordering::Relaxed);
+    TILT_Y_BITS.store(ty.to_bits(), Ordering::Relaxed);
+    // 笔尖按下 = PK_BUTTONS bit0
+    IN_CONTACT.store((pkt.buttons & 0x01) != 0 || pressure > 0.02, Ordering::Relaxed);
+    LAST_MS.store(now_ms(), Ordering::Relaxed);
 }
 
-fn wintab_dll_addr(name: &'static [u8]) -> usize {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    unsafe {
-        let nd: Vec<u16> = "user32.dll"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let h = LoadLibraryW(nd.as_ptr());
-        if h.is_null() {
+/// 启动 WinTab 线程（幂等）
+pub fn install(_hwnd: isize) {
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("wintab".into())
+        .spawn(|| unsafe { run_wintab_thread() })
+        .ok();
+}
+
+unsafe fn run_wintab_thread() {
+    // 全部动态加载（避免 windows-sys 类型差异）
+    type RegClass = unsafe extern "system" fn(*const core::ffi::c_void) -> u16;
+    type CreateWin = unsafe extern "system" fn(
+        u32, *const u16, *const u16, u32, i32, i32, i32, i32, isize, isize, isize, *const core::ffi::c_void,
+    ) -> isize;
+    type GetMsg = unsafe extern "system" fn(*mut Msg, isize, u32, u32) -> i32;
+    type DispMsg = unsafe extern "system" fn(*const Msg) -> isize;
+    type TransMsg = unsafe extern "system" fn(*const Msg) -> i32;
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        l_private: u32,
+    }
+
+    let Some(a) = api().as_ref() else {
+        OPEN_RESULT.store(4, Ordering::Relaxed);
+        return;
+    };
+    let lib = LoadLibraryA(b"user32.dll\0".as_ptr());
+    if lib.is_null() {
+        OPEN_RESULT.store(4, Ordering::Relaxed);
+        return;
+    }
+    let reg: RegClass = match GetProcAddress(lib, b"RegisterClassW\0".as_ptr()) {
+        Some(f) => std::mem::transmute(f),
+        None => {
+            OPEN_RESULT.store(4, Ordering::Relaxed);
+            return;
+        }
+    };
+    let create: CreateWin = match GetProcAddress(lib, b"CreateWindowExW\0".as_ptr()) {
+        Some(f) => std::mem::transmute(f),
+        None => {
+            OPEN_RESULT.store(4, Ordering::Relaxed);
+            return;
+        }
+    };
+    let get_msg: GetMsg = match GetProcAddress(lib, b"GetMessageW\0".as_ptr()) {
+        Some(f) => std::mem::transmute(f),
+        None => {
+            OPEN_RESULT.store(4, Ordering::Relaxed);
+            return;
+        }
+    };
+    let trans_msg: TransMsg = match GetProcAddress(lib, b"TranslateMessage\0".as_ptr()) {
+        Some(f) => std::mem::transmute(f),
+        None => {
+            OPEN_RESULT.store(4, Ordering::Relaxed);
+            return;
+        }
+    };
+    let disp_msg: DispMsg = match GetProcAddress(lib, b"DispatchMessageW\0".as_ptr()) {
+        Some(f) => std::mem::transmute(f),
+        None => {
+            OPEN_RESULT.store(4, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let class_name: Vec<u16> = "MENGAYING_WinTab\0".encode_utf16().collect();
+    let wc = WndClassW {
+        style: 0,
+        lpfn_wnd_proc: Some(default_wnd_proc),
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: 0,
+        h_icon: 0,
+        h_cursor: 0,
+        hbr_background: 0,
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: class_name.as_ptr(),
+    };
+    reg(&wc as *const WndClassW as *const core::ffi::c_void);
+    let hwnd = create(
+        0,
+        class_name.as_ptr(),
+        class_name.as_ptr(),
+        0,
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        std::ptr::null(),
+    );
+    if hwnd == 0 {
+        OPEN_RESULT.store(3, Ordering::Relaxed);
+        return;
+    }
+    // 取默认上下文
+    let mut lc: LogContext = std::mem::zeroed();
+    let info_ok = (a.info)(0, 0, &mut lc as *mut LogContext as *mut _);
+    if info_ok == 0 {
+        OPEN_RESULT.store(2, Ordering::Relaxed);
+        return;
+    }
+    lc.options |= CXO_SYSTEM | CXO_MESSAGES;
+    lc.msg_base = WT_DEFBASE;
+    lc.device = hwnd;
+    lc.pkt_data = PK_CURSOR | PK_BUTTONS | PK_X | PK_Y | PK_NORMAL_PRESSURE | PK_ORIENTATION;
+    lc.pkt_mode = 0;
+    lc.move_mask = 0;
+    lc.pkt_rate = 0;
+    let ctx = (a.open)(hwnd, &mut lc, 1);
+    if ctx == 0 {
+        OPEN_RESULT.store(3, Ordering::Relaxed);
+        return;
+    }
+    OPEN_RESULT.store(1, Ordering::Relaxed);
+    // 消息泵
+    let mut msg: Msg = std::mem::zeroed();
+    loop {
+        let r = get_msg(&mut msg, 0, 0, 0);
+        if r <= 0 {
+            break;
+        }
+        if msg.message == WT_PACKET {
+            on_packet(msg.l_param, msg.w_param as u32);
+            continue;
+        }
+        if msg.message == WT_PROXIMITY {
+            PROXIMITY.store(msg.w_param != 0, Ordering::Relaxed);
+            continue;
+        }
+        trans_msg(&msg);
+        disp_msg(&msg);
+    }
+}
+
+unsafe extern "system" fn default_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    w: usize,
+    l: isize,
+) -> isize {
+    type DefProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+    static DEF: OnceLock<usize> = OnceLock::new();
+    let f = *DEF.get_or_init(|| {
+        let lib = LoadLibraryA(b"user32.dll\0".as_ptr());
+        if lib.is_null() {
             return 0;
         }
-        let cname = name
-            .iter()
-            .copied()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u8>>();
-        GetProcAddress(h, cname.as_ptr()).map(|f| f as usize).unwrap_or(0)
+        GetProcAddress(lib, b"DefWindowProcW\0".as_ptr())
+            .map(|p| p as usize)
+            .unwrap_or(0)
+    });
+    if f == 0 {
+        return 0;
     }
+    let def: DefProc = std::mem::transmute(f);
+    def(hwnd, msg, w, l)
 }
 
-unsafe fn set_cursor_pos(x: i32, y: i32) {
-    type F = unsafe extern "system" fn(i32, i32) -> i32;
-    static FN: std::sync::OnceLock<F> = std::sync::OnceLock::new();
-    let f = *FN.get_or_init(|| std::mem::transmute(wintab_dll_addr(b"SetCursorPos")));
-    if f as usize != 0 {
-        f(x, y);
-    }
+/// 读取当前笔状态：(是否活跃, 压力, 倾斜x, 倾斜y, 是否接触)
+pub fn sample() -> (bool, f32, f32, f32, bool) {
+    let last = LAST_MS.load(Ordering::Relaxed);
+    let fresh = last > 0 && now_ms().saturating_sub(last) < 400;
+    let pressure = f32::from_bits(PRESSURE_BITS.load(Ordering::Relaxed));
+    let tx = f32::from_bits(TILT_X_BITS.load(Ordering::Relaxed));
+    let ty = f32::from_bits(TILT_Y_BITS.load(Ordering::Relaxed));
+    let contact = IN_CONTACT.load(Ordering::Relaxed);
+    (fresh, pressure, tx, ty, contact)
 }
 
-unsafe fn mouse_event(flags: u32, dx: i32, dy: i32) {
-    type F = unsafe extern "system" fn(u32, i32, i32, u32, usize) -> ();
-    static FN: std::sync::OnceLock<F> = std::sync::OnceLock::new();
-    let f = *FN.get_or_init(|| std::mem::transmute(wintab_dll_addr(b"mouse_event")));
-    if f as usize != 0 {
-        f(flags, dx, dy, 0, 0);
-    }
-}
-
-/// 诊断统计：(是否已打开 WinTab 上下文, 收到的包数)
+/// (是否已打开, 包计数)
 pub fn stats() -> (bool, usize) {
-    (OPENED.load(Ordering::Relaxed), PKT_COUNT.load(Ordering::Relaxed))
+    (
+        OPEN_RESULT.load(Ordering::Relaxed) == 1,
+        PKT_COUNT.load(Ordering::Relaxed),
+    )
+}
+
+/// 兼容旧接口：WinTab 消息由内部线程处理，这里无需转发
+pub fn handle_packet(_l: isize, _w: usize) {
+    let _ = PROXIMITY.load(Ordering::Relaxed);
 }
