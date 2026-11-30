@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 //! MENGAYING 原生版（Rust + egui）：直接调用 mengaying-engine，无 WebView2/WASM/JS。
 //!
 //! MVP：画布缩放平移、画笔/橡皮/移动/油漆桶/抓手/放大镜/矩形选区、
