@@ -2502,10 +2502,11 @@ impl eframe::App for App {
             let (wt_open, wt_pkts) = wintab::stats();
             let wt_res = wintab::OPEN_RESULT.load(std::sync::atomic::Ordering::Relaxed);
             let (active, s) = pen::sample();
+            let (wx, wy, wdown) = wintab::last_pos();
             let _ = std::fs::write(
                 "F:\\temp\\native-pen.log",
                 format!(
-                    "指针 {pm} 类型[触{} 笔{} 鼠{}] 笔 {penm} WinTab开 {} 包 {wt_pkts} 结果 {wt_res} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
+                    "指针 {pm} 类型[触{} 笔{} 鼠{}] 笔 {penm} WinTab开 {} 包 {wt_pkts} 结果 {wt_res} 位置 {wx}x{wy} 按下{wdown} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
                     types[2], types[3], types[4],
                     wt_open,
                     inst,
