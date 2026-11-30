@@ -43,7 +43,7 @@ pub fn accent_light(def: &ThemeDef) -> Color32 {
 
 /// 由主题生成完整 egui 样式
 pub fn app_style(def: &ThemeDef) -> egui::Style {
-    let bg = Color32::from_rgb(def.bg[0], def.bg[1], def.bg[2]);
+    let _bg = Color32::from_rgb(def.bg[0], def.bg[1], def.bg[2]);
     let panel = mix(def.bg, [255, 255, 255], 0.045);
     let window = mix(def.bg, [255, 255, 255], 0.08);
     let faint = mix(def.bg, [255, 255, 255], 0.14);
@@ -62,10 +62,10 @@ pub fn app_style(def: &ThemeDef) -> egui::Style {
     v.extreme_bg_color = extreme;
     v.override_text_color = Some(mix([255, 255, 255], def.bg, 0.06));
     v.selection.bg_fill = ac;
-    v.selection.stroke = Stroke::new(1.0, ac2);
-    v.window_stroke = Stroke::new(1.0, mix(def.bg, [255, 255, 255], 0.25));
+    v.selection.stroke = Stroke::new(1.0_f32, ac2);
+    v.window_stroke = Stroke::new(1.0_f32, mix(def.bg, [255, 255, 255], 0.25));
     v.window_corner_radius = CornerRadius::same(9);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, mix(def.bg, [255, 255, 255], 0.2));
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, mix(def.bg, [255, 255, 255], 0.2));
     v.widgets.inactive.weak_bg_fill = mix(def.bg, [255, 255, 255], 0.06);
     v.widgets.inactive.bg_fill = mix(def.bg, [255, 255, 255], 0.085);
     v.widgets.inactive.corner_radius = CornerRadius::same(6);
