@@ -7,9 +7,11 @@
 use std::path::PathBuf;
 
 mod pen;
+mod rawpen;
 mod text;
 mod theme;
 mod wintab;
+mod wintab_diag;
 
 use eframe::egui;
 use mengaying_engine::brush::{BrushParams, BrushPoint, StrokeSession};
@@ -386,6 +388,9 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // 启动 WinTab 笔输入线程（独立线程 + 隐藏窗口，参考 Krita/GIMP 做法）
         wintab::install(0);
+        // Raw Input 后台轮询安装（窗口就绪后自动注册）
+        rawpen::install_async();
+        // Raw Input 常驻检测（RIDEV_INPUTSINK：不受焦点/命中测试影响）
         // 中文字体
         let mut fonts = egui::FontDefinitions::default();
         let mut loaded = false;
@@ -2373,6 +2378,17 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
         self.frame_count += 1;
+        // 窗口句柄就绪后由 UI 线程挂载子类（SetWindowSubclass 必须在窗口所属线程调用）
+        {
+            let h = rawpen::MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) as isize;
+            if h != 0 {
+                pen::install_on(h);
+            } else {
+                // 句柄未就绪：保持重绘，尽快完成挂载
+                ctx.request_repaint();
+            }
+        }
+        // 笔输入捕获层：主窗口就绪后懒创建，每帧同步位置
         if self.frame_count == 1 {
             startup_log("首帧渲染");
         } else if self.frame_count == 60 {
@@ -2444,6 +2460,25 @@ impl eframe::App for App {
                 let (pen_active, s) = pen::sample();
                 let (pmsg, pmsg2, installed, types) = pen::stats();
                 let (wt_open, wt_pkts) = wintab::stats();
+                let (rp_reg, rp_hid, rp_other) = rawpen::stats();
+                let src = if wt_pkts > 0 {
+                    "WinTab"
+                } else if pmsg2 > 0 {
+                    "指针"
+                } else if rp_hid > 0 {
+                    "原始"
+                } else {
+                    "无"
+                };
+                ui.separator();
+                ui.label(format!(
+                    "压感:{} {:.2} · 原始:{} {}/{}",
+                    src,
+                    s.pressure,
+                    if rp_reg == 1 { "开" } else { "关" },
+                    rp_hid,
+                    rp_other
+                ));
                 ui.separator();
                 ui.label(format!(
                     "指针 {pmsg} · 类型 触{}/笔{}/鼠{} · 笔 {pmsg2} · WinTab {} {} · {}",
@@ -2503,17 +2538,19 @@ impl eframe::App for App {
             let wt_res = wintab::OPEN_RESULT.load(std::sync::atomic::Ordering::Relaxed);
             let (active, s) = pen::sample();
             let (wx, wy, wdown) = wintab::last_pos();
+            let (wins, hist) = pen::win_stats();
+            let msg_total = pen::msg_total();
+
             let _ = std::fs::write(
                 "F:\\temp\\native-pen.log",
                 format!(
-                    "指针 {pm} 类型[触{} 笔{} 鼠{}] 笔 {penm} WinTab开 {} 包 {wt_pkts} 结果 {wt_res} 位置 {wx}x{wy} 按下{wdown} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 倾斜 {:.0}/{:.0} 时间 {}",
+                    " 窗口{wins} 总消息{msg_total} 消息[下{} 移{} 上{} 入{} 离{} 触{}] 指针 {pm} 类型[触{} 笔{} 鼠{}] 笔 {penm} WinTab开 {} 包 {wt_pkts} 结果 {wt_res} 位置 {wx}x{wy} 按下{wdown} 挂载 {} 活动 {active} 压力 {:.3} 接触 {} 时间 {}",
+                    hist[0], hist[1], hist[2], hist[3], hist[4], hist[5],
                     types[2], types[3], types[4],
                     wt_open,
                     inst,
                     s.pressure,
                     s.in_contact,
-                    s.tilt_x,
-                    s.tilt_y,
                     chrono_like_ts()
                 ),
             );
@@ -3034,6 +3071,11 @@ fn run_selftest() -> i32 {
 }
 
 fn main() -> eframe::Result {
+    // WinTab 诊断模式：mengaying-native.exe --wintabtest
+    if std::env::args().any(|a| a == "--wintabtest") {
+        wintab_diag::run();
+        std::process::exit(0);
+    }
     // 自检模式：mengaying-native.exe --selftest
     if std::env::args().any(|a| a == "--selftest") {
         let code = run_selftest();
