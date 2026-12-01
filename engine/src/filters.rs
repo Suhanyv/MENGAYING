@@ -349,3 +349,36 @@ pub fn sharpen(r: &mut Raster, mask: Option<&Mask>, amount: f32) {
         }
     }
 }
+/// 色调曲线：阴影/中间调/高光三段平滑调节（各 -100..100）
+pub fn tone_curve(r: &mut Raster, mask: Option<&Mask>, shadows: f32, midtones: f32, highlights: f32) {
+    let s = shadows.clamp(-100.0, 100.0) / 100.0;
+    let m = midtones.clamp(-100.0, 100.0) / 100.0;
+    let h = highlights.clamp(-100.0, 100.0) / 100.0;
+    // 构建 0..255 查找表：三段高斯权重叠加
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let x = i as f32 / 255.0;
+        // 阴影权重（暗部）、中间调权重、高光权重
+        let ws = (1.0 - x).powi(2);
+        let wm = 1.0 - (2.0 * x - 1.0).abs();
+        let wh = x.powi(2);
+        let delta = ws * s * 0.5 + wm * m * 0.5 + wh * h * 0.5;
+        let v = (x + delta).clamp(0.0, 1.0);
+        *slot = (v * 255.0).round() as u8;
+    }
+    for y in 0..r.h {
+        for x in 0..r.w {
+            if let Some(mk) = mask {
+                if !mk.get(x, y) {
+                    continue;
+                }
+            }
+            let p = r.get(x, y);
+            r.set(
+                x,
+                y,
+                Rgba::new(lut[p.r as usize], lut[p.g as usize], lut[p.b as usize], p.a),
+            );
+        }
+    }
+}
