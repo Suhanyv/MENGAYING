@@ -96,3 +96,57 @@ pub fn translate(raster: &mut Raster, dx: i64, dy: i64) {
         }
     }
 }
+
+/// 水平翻转（左右镜像）
+pub fn flip_h(raster: &mut Raster) {
+    let w = raster.w as usize;
+    let h = raster.h as usize;
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..(w / 2) {
+            let a = row + x * 4;
+            let b = row + (w - 1 - x) * 4;
+            for k in 0..4 {
+                raster.px.swap(a + k, b + k);
+            }
+        }
+    }
+}
+
+/// 垂直翻转（上下镜像）
+pub fn flip_v(raster: &mut Raster) {
+    let w = raster.w as usize;
+    let h = raster.h as usize;
+    let stride = w * 4;
+    for y in 0..(h / 2) {
+        let a = y * stride;
+        let b = (h - 1 - y) * stride;
+        for k in 0..stride {
+            raster.px.swap(a + k, b + k);
+        }
+    }
+}
+
+/// 蒙版水平翻转
+pub fn flip_mask_h(mask: &mut Mask) {
+    let (w, h) = (mask.w as usize, mask.h as usize);
+    for y in 0..h {
+        for x in 0..(w / 2) {
+            let a = mask.idx(x as u32, y as u32);
+            let b = mask.idx((w - 1 - x) as u32, y as u32);
+            mask.data.swap(a, b);
+        }
+    }
+}
+
+/// 蒙版垂直翻转
+pub fn flip_mask_v(mask: &mut Mask) {
+    let (w, h) = (mask.w as usize, mask.h as usize);
+    for y in 0..(h / 2) {
+        for x in 0..w {
+            let a = mask.idx(x as u32, y as u32);
+            let b = mask.idx(x as u32, (h - 1 - y) as u32);
+            mask.data.swap(a, b);
+        }
+    }
+}
