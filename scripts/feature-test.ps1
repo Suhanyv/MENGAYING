@@ -1,4 +1,11 @@
 # MENGAYING automated feature test (pure ASCII)
+# 启动干净实例（跳过自动保存恢复弹窗，避免遮挡画布）
+Get-Process mengaying-native -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 1500
+$env:MENGAYING_NORESTORE = '1'
+Start-Process 'F:\MEngAYiNg\target\release\mengaying-native.exe'
+Start-Sleep -Seconds 7
+
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
