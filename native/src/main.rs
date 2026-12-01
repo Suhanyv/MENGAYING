@@ -25,6 +25,18 @@ use mengaying_engine::selection::{self, SelMode};
 use mengaying_engine::types::Rgba;
 use mengaying_engine::Engine;
 
+// ================= 多文档标签 =================
+
+/// 非活动标签页的快照（切回时恢复）
+struct TabEntry {
+    title: String,
+    bytes: Vec<u8>,
+    path: Option<PathBuf>,
+    dirty: bool,
+    active_layer: usize,
+    view: View,
+}
+
 // ================= 画笔预设 =================
 
 #[derive(Clone, Default)]
@@ -260,6 +272,10 @@ struct App {
     tr_rotate: f32,
     tr_tx: f32,
     tr_ty: f32,
+    /// 后台标签页（快照）
+    tabs: Vec<TabEntry>,
+    /// 当前标签标题
+    tab_title: String,
     /// 图层组
     groups: Vec<LayerGroup>,
     /// 新建组名输入
@@ -617,6 +633,8 @@ impl App {
             lasso_pts: Vec::new(),
             locked_layers: std::collections::HashSet::new(),
             groups: Vec::new(),
+            tabs: Vec::new(),
+            tab_title: "未命名".to_owned(),
             new_group_name: "组1".to_owned(),
             sym_mode: 0,
             show_grid: false,
@@ -738,6 +756,59 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 把当前文档快照进 tabs（切走前调用）
+    fn stash_current_tab(&mut self) {
+        let bytes = self.eng.doc.to_bytes();
+        let title = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| self.tab_title.clone());
+        self.tabs.push(TabEntry {
+            title,
+            bytes,
+            path: self.path.clone(),
+            dirty: self.dirty,
+            active_layer: self.active_layer,
+            view: self.view,
+        });
+    }
+
+    /// 切换到后台标签 i
+    fn switch_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.stash_current_tab();
+        let tab = self.tabs.remove(i);
+        let doc = Document::from_bytes(&tab.bytes).unwrap_or_else(|| Document::new(1280, 720, Rgba::new(255, 255, 255, 255)));
+        self.eng.doc = doc;
+        self.eng.history = History::new(50);
+        self.eng.reset_buffers();
+        self.eng.doc_version = 0;
+        self.eng.comp_cache = None;
+        self.path = tab.path;
+        self.dirty = tab.dirty;
+        self.active_layer = tab.active_layer.min(self.eng.doc.layers.len().saturating_sub(1));
+        self.view = tab.view;
+        self.tab_title = tab.title;
+        self.tex = None;
+        self.tex_dirty = true;
+        self.session = None;
+        self.drawing = false;
+        self.pending_full_row = Some(0);
+        self.status = "已切换文档".to_owned();
+    }
+
+    /// 关闭后台标签 i
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(i);
+        self.status = format!("已关闭 {}", t.title);
     }
 
     fn refresh_composite(&mut self) {
@@ -971,6 +1042,8 @@ impl App {
             lasso_pts: Vec::new(),
             locked_layers: std::collections::HashSet::new(),
             groups: Vec::new(),
+            tabs: Vec::new(),
+            tab_title: "未命名".to_owned(),
             new_group_name: "组1".to_owned(),
             sym_mode: 0,
             show_grid: false,
@@ -3164,6 +3237,36 @@ impl App {
                 }
             });
         });
+        // 文档标签栏
+        ui.separator();
+        let mut switch_to: Option<usize> = None;
+        let mut close_tab: Option<usize> = None;
+        let mut new_tab = false;
+        ui.horizontal(|ui| {
+            for (ti, t) in self.tabs.iter().enumerate() {
+                if ui.small_button(&t.title).clicked() {
+                    switch_to = Some(ti);
+                }
+                if ui.small_button("×").clicked() {
+                    close_tab = Some(ti);
+                }
+            }
+            if ui.small_button("+ 新文档").clicked() {
+                new_tab = true;
+            }
+            ui.label(egui::RichText::new(format!("当前：{}", self.tab_title)).weak());
+        });
+        if let Some(ti) = switch_to {
+            self.switch_tab(ti);
+        }
+        if let Some(ti) = close_tab {
+            self.close_tab(ti);
+        }
+        if new_tab {
+            self.stash_current_tab();
+            self.new_doc();
+            self.tab_title = format!("未命名{}", self.tabs.len() + 1);
+        }
     }
 }
 
