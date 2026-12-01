@@ -266,6 +266,12 @@ struct App {
     new_group_name: String,
     /// 对称绘制模式：0 关 1 垂直镜像 2 水平镜像 3 双向
     sym_mode: u8,
+    /// 是否在蒙版上绘制
+    paint_mask: bool,
+    /// 蒙版笔画工作缓冲
+    mask_work: Option<Raster>,
+    /// 笔画前的蒙版快照
+    mask_before: Option<Mask>,
     /// 笔刷间距（相对笔刷大小，0.05~2.0）
     brush_spacing: f32,
     /// 笔刷抖动（0~1，随机偏移半径）
@@ -616,6 +622,9 @@ impl App {
             show_grid: false,
             brush_spacing: 0.15,
             brush_jitter: 0.0,
+            paint_mask: false,
+            mask_work: None,
+            mask_before: None,
             grid_step: 64.0,
             brush_presets: Vec::new(),
             preset_name: "预设1".to_owned(),
@@ -967,6 +976,9 @@ impl App {
             show_grid: false,
             brush_spacing: 0.15,
             brush_jitter: 0.0,
+            paint_mask: false,
+            mask_work: None,
+            mask_before: None,
             grid_step: 64.0,
             brush_presets: Vec::new(),
             preset_name: "预设1".to_owned(),
@@ -1110,7 +1122,25 @@ impl App {
         self.stroke_idx = usize::MAX;
         self.stroke_pts_total = 1;
         self.eng.history.cancel();
-        self.eng.history.begin_layer(&self.eng.doc, idx);
+        // 蒙版绘制：整幅快照 + 工作缓冲
+        let painting_mask = self.paint_mask && self.eng.doc.layers[idx].mask.is_some();
+        if painting_mask {
+            self.eng.history.begin(&self.eng.doc);
+            self.mask_before = self.eng.doc.layers[idx].mask.clone();
+            let (w, h) = (self.eng.doc.w, self.eng.doc.h);
+            match self.mask_work.as_mut() {
+                Some(buf) if buf.w == w && buf.h == h => buf.px.fill(0),
+                _ => {
+                    let mut buf = Raster::new(w, h);
+                    buf.px.fill(0);
+                    self.mask_work = Some(buf);
+                }
+            }
+        } else {
+            self.mask_before = None;
+            self.mask_work = None;
+            self.eng.history.begin_layer(&self.eng.doc, idx);
+        }
         let (pr, tx, ty) = self.pen_input();
         let pt = BrushPoint {
             x: doc_pt.x,
@@ -1234,10 +1264,20 @@ impl App {
             }
         }
         if let Some((idx, sess)) = &mut self.session {
-            sess.append(&mut self.eng.doc.layers[*idx].raster, None, &path);
+            let mut work = self.mask_work.take();
+            let raster = match work.as_mut() {
+                Some(buf) => buf,
+                None => &mut self.eng.doc.layers[*idx].raster,
+            };
+            sess.append(raster, None, &path);
             if !extra.is_empty() {
-                sess.append(&mut self.eng.doc.layers[*idx].raster, None, &extra);
+                sess.append(raster, None, &extra);
             }
+            self.mask_work = work;
+        }
+        // 蒙版绘制：把工作缓冲的覆盖度实时映射到蒙版
+        if self.mask_work.is_some() && self.mask_before.is_some() {
+            self.apply_mask_work(None);
         }
         self.grow_delta(x, y);
         // 平滑路径跨越上一采样点 → 本帧点，脏区需包含上一段（保证不漏合成）
@@ -1388,16 +1428,72 @@ impl App {
         self.last_comp_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
+    /// 把蒙版工作缓冲的 alpha 映射到当前图层蒙版（画笔=隐藏，橡皮=恢复）
+    fn apply_mask_work(&mut self, bbox: Option<[i32; 4]>) {
+        let (Some(work), Some(before)) = (self.mask_work.as_ref(), self.mask_before.as_ref())
+        else {
+            return;
+        };
+        let idx = self.active_layer;
+        if idx >= self.eng.doc.layers.len() {
+            return;
+        }
+        let (w, h) = (self.eng.doc.w, self.eng.doc.h);
+        let (x0, y0, x1, y1) = match bbox {
+            Some(b) => (
+                b[0].clamp(0, w as i32) as u32,
+                b[1].clamp(0, h as i32) as u32,
+                b[2].clamp(0, w as i32) as u32,
+                b[3].clamp(0, h as i32) as u32,
+            ),
+            None => (0, 0, w, h),
+        };
+        let hide = self.tool != Tool::Eraser;
+        let Some(mask) = self.eng.doc.layers[idx].mask.as_mut() else {
+            return;
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let a = work.get(x, y).a;
+                if a == 0 {
+                    continue;
+                }
+                let base = before.value(x, y) as f32;
+                let af = a as f32 / 255.0;
+                let v = if hide {
+                    base * (1.0 - af)
+                } else {
+                    base + (255.0 - base) * af
+                };
+                let vi = mask.idx(x, y);
+                mask.data[vi] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
     fn stroke_end(&mut self) {
         if self.session.is_some() {
             self.strokes_done += 1;
             self.last_stroke_pts = self.stroke_pts_total;
         }
         if let Some((idx, mut sess)) = self.session.take() {
-            sess.finish(&mut self.eng.doc.layers[idx].raster, None);
-            if self.eng.history.commit("画笔".to_owned(), &self.eng.doc) {
+            let mut work = self.mask_work.take();
+            let raster = match work.as_mut() {
+                Some(buf) => buf,
+                None => &mut self.eng.doc.layers[idx].raster,
+            };
+            sess.finish(raster, None);
+            self.mask_work = work;
+            let mask_stroke = self.mask_before.is_some();
+            if mask_stroke {
+                self.apply_mask_work(None);
+            }
+            let label = if mask_stroke { "蒙版" } else { "画笔" };
+            if self.eng.history.commit(label.to_owned(), &self.eng.doc) {
                 self.dirty = true;
             }
+            self.mask_work = None;
+            self.mask_before = None;
         }
         self.drawing = false;
         self.ink_last = None;
@@ -2600,7 +2696,41 @@ impl App {
                     } else {
                         egui::RichText::new(&name)
                     };
-                    // 所属组标签
+                    // 蒙版控制（当前图层）
+                    if sel {
+                        let has_mask = self.eng.doc.layers[i].mask.is_some();
+                        if has_mask {
+                            let mut pm = self.paint_mask;
+                            if ui
+                                .add(egui::Button::new(if pm { "画M" } else { "M" }).frame(false))
+                                .on_hover_text("在蒙版上绘制（画笔=隐藏 橡皮=恢复）")
+                                .clicked()
+                            {
+                                pm = !pm;
+                                self.paint_mask = pm;
+                                self.status = if pm { "蒙版绘制开启".to_owned() } else { "蒙版绘制关闭".to_owned() };
+                            }
+                            if ui.small_button("删M").clicked() {
+                                self.eng.history.begin(&self.eng.doc);
+                                self.eng.doc.layers[i].mask = None;
+                                self.paint_mask = false;
+                                if self.eng.history.commit("删除蒙版".to_owned(), &self.eng.doc) {
+                                    self.dirty = true;
+                                }
+                                self.refresh_composite();
+                            }
+                        } else if ui.small_button("+M").on_hover_text("添加蒙版（白=全显示）").clicked() {
+                            self.eng.history.begin(&self.eng.doc);
+                            let (w, h) = (self.eng.doc.w, self.eng.doc.h);
+                            let mut mk = Mask::new(w, h);
+                            mk.set_all();
+                            self.eng.doc.layers[i].mask = Some(mk);
+                            if self.eng.history.commit("添加蒙版".to_owned(), &self.eng.doc) {
+                                self.dirty = true;
+                            }
+                            self.refresh_composite();
+                        }
+                    }                    // 所属组标签
                     let lid_tag = self.eng.doc.layers[i].id;
                     if let Some(g) = self.groups.iter().find(|g| g.ids.contains(&lid_tag)) {
                         ui.label(egui::RichText::new(format!("[{}]", g.name)).weak().small());
