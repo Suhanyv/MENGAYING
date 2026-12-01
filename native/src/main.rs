@@ -266,6 +266,10 @@ struct App {
     new_group_name: String,
     /// 对称绘制模式：0 关 1 垂直镜像 2 水平镜像 3 双向
     sym_mode: u8,
+    /// 笔刷间距（相对笔刷大小，0.05~2.0）
+    brush_spacing: f32,
+    /// 笔刷抖动（0~1，随机偏移半径）
+    brush_jitter: f32,
     /// 是否显示网格
     show_grid: bool,
     /// 网格间距（文档像素）
@@ -610,6 +614,8 @@ impl App {
             new_group_name: "组1".to_owned(),
             sym_mode: 0,
             show_grid: false,
+            brush_spacing: 0.15,
+            brush_jitter: 0.0,
             grid_step: 64.0,
             brush_presets: Vec::new(),
             preset_name: "预设1".to_owned(),
@@ -959,6 +965,8 @@ impl App {
             new_group_name: "组1".to_owned(),
             sym_mode: 0,
             show_grid: false,
+            brush_spacing: 0.15,
+            brush_jitter: 0.0,
             grid_step: 64.0,
             brush_presets: Vec::new(),
             preset_name: "预设1".to_owned(),
@@ -1155,6 +1163,43 @@ impl App {
         let x = doc_pt.x.clamp(-m, self.eng.doc.w as f32 + m);
         let y = doc_pt.y.clamp(-m, self.eng.doc.h as f32 + m);
         let (pr, tx, ty) = self.pen_input();
+        // 间距插值 + 抖动：在上一采样点到当前点之间按间距补点
+        let mut path: Vec<BrushPoint> = Vec::new();
+        let spacing = (self.brush_size * self.brush_spacing).max(0.5);
+        let jitter = self.brush_jitter.clamp(0.0, 1.0) * self.brush_size * 0.5;
+        let prev = self.last_stroke_pt;
+        if let Some(p0) = prev {
+            let dx = x - p0.x;
+            let dy = y - p0.y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let n = (dist / spacing).floor() as usize;
+            for k in 1..=n {
+                let t = k as f32 / (n + 1) as f32;
+                let (mut px, mut py) = (p0.x + dx * t, p0.y + dy * t);
+                if jitter > 0.01 {
+                    // 简单伪随机偏移
+                    let seed = (px as i64 * 73856 + py as i64 * 19349 + self.stroke_pts_total as i64) as u64;
+                    let r1 = ((seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 33) as f32 / 2147483648.0) - 1.0;
+                    let r2 = ((seed.wrapping_mul(2862933555777941757).wrapping_add(3037000493) >> 33) as f32 / 2147483648.0) - 1.0;
+                    px += r1 * jitter;
+                    py += r2 * jitter;
+                }
+                path.push(BrushPoint {
+                    x: px,
+                    y: py,
+                    pressure: pr,
+                    tilt_x: tx,
+                    tilt_y: ty,
+                });
+            }
+        }
+        path.push(BrushPoint {
+            x,
+            y,
+            pressure: pr,
+            tilt_x: tx,
+            tilt_y: ty,
+        });
         // 对称绘制：镜像点（以画布中线为轴）
         let mut extra: Vec<BrushPoint> = Vec::new();
         if self.sym_mode != 0 {
@@ -1189,17 +1234,7 @@ impl App {
             }
         }
         if let Some((idx, sess)) = &mut self.session {
-            sess.append(
-                &mut self.eng.doc.layers[*idx].raster,
-                None,
-                &[BrushPoint {
-                    x,
-                    y,
-                    pressure: pr,
-                    tilt_x: tx,
-                    tilt_y: ty,
-                }],
-            );
+            sess.append(&mut self.eng.doc.layers[*idx].raster, None, &path);
             if !extra.is_empty() {
                 sess.append(&mut self.eng.doc.layers[*idx].raster, None, &extra);
             }
@@ -2311,6 +2346,17 @@ impl App {
                 .suffix(" 越小越灵敏"),
         );
         // 画笔预设库
+        ui.label(egui::RichText::new("笔刷细节").strong());
+        ui.add(
+            egui::Slider::new(&mut self.brush_spacing, 0.05..=2.0)
+                .text("间距")
+                .suffix("×大小"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.brush_jitter, 0.0..=1.0)
+                .text("抖动")
+                .suffix("（随机散开）"),
+        );
         ui.label(egui::RichText::new("预设").strong());
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.preset_name).desired_width(60.0));
@@ -2960,7 +3006,19 @@ impl App {
             });
             ui.menu_button("帮助", |ui| {
                 if ui.button("关于").clicked() {
-                    self.status = "MENGAYING 原生版 v0.4 —— Rust 引擎 + egui 界面".to_owned();
+                    self.status = format!("MENGAYING 原生版 v{} —— Rust 引擎 + egui 界面", env!("CARGO_PKG_VERSION"));
+                    ui.close_menu();
+                }
+                if ui.button("检查更新…").clicked() {
+                    let _ = std::process::Command::new("cmd")
+                        .args([
+                            "/c",
+                            "start",
+                            "",
+                            "https://github.com/Suhanyv/MENGAYING/releases/latest",
+                        ])
+                        .status();
+                    self.status = "已打开下载页（最新版本列表）".to_owned();
                     ui.close_menu();
                 }
                 if ui.button("安装到本机（创建桌面快捷方式）").clicked() {
