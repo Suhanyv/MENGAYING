@@ -20,6 +20,17 @@ const PK_Y: u32 = 0x0100;
 const PK_NORMAL_PRESSURE: u32 = 0x0400;
 const PK_ORIENTATION: u32 = 0x1000;
 
+// ---- wintab.h 类别/索引（注意：DVC_* 是小数字）----
+const WTI_DEFCONTEXT: u32 = 3;
+#[allow(dead_code)]
+const WTI_DEVICES: u32 = 100;
+#[allow(dead_code)]
+const DVC_X: u32 = 3;
+#[allow(dead_code)]
+const DVC_Y: u32 = 4;
+#[allow(dead_code)]
+const DVC_NPRESSURE: u32 = 9;
+
 const CXO_SYSTEM: u32 = 0x8000;
 const CXO_MESSAGES: u32 = 0x0004;
 const WT_DEFBASE: u32 = 0x7FF0;
@@ -202,6 +213,7 @@ fn mouse_event(flags: u32) {
 }
 
 /// 桥接开关（调试用）
+#[allow(dead_code)]
 pub fn set_bridge(on: bool) {
     BRIDGE.store(on, Ordering::Relaxed);
 }
@@ -340,7 +352,7 @@ unsafe fn run_wintab_thread() {
     }
     // 取默认上下文
     let mut lc: LogContext = std::mem::zeroed();
-    let info_ok = (a.info)(0, 0, &mut lc as *mut LogContext as *mut _);
+    let info_ok = (a.info)(WTI_DEFCONTEXT, 0, &mut lc as *mut LogContext as *mut _);
     if info_ok == 0 {
         OPEN_RESULT.store(2, Ordering::Relaxed);
         return;
@@ -403,6 +415,7 @@ unsafe extern "system" fn default_wnd_proc(
 }
 
 /// 读取当前笔状态：(是否活跃, 压力, 倾斜x, 倾斜y, 是否接触)
+#[allow(dead_code)]
 pub fn sample() -> (bool, f32, f32, f32, bool) {
     let last = LAST_MS.load(Ordering::Relaxed);
     let fresh = last > 0 && now_ms().saturating_sub(last) < 400;
