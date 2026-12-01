@@ -25,6 +25,17 @@ use mengaying_engine::selection::{self, SelMode};
 use mengaying_engine::types::Rgba;
 use mengaying_engine::Engine;
 
+// ================= 画笔预设 =================
+
+#[derive(Clone, Default)]
+struct BrushPreset {
+    name: String,
+    size: f32,
+    hardness: f32,
+    opacity: f32,
+    tip: u8,
+}
+
 // ================= 图层组 =================
 
 #[derive(Clone, Default)]
@@ -253,6 +264,16 @@ struct App {
     groups: Vec<LayerGroup>,
     /// 新建组名输入
     new_group_name: String,
+    /// 对称绘制模式：0 关 1 垂直镜像 2 水平镜像 3 双向
+    sym_mode: u8,
+    /// 是否显示网格
+    show_grid: bool,
+    /// 网格间距（文档像素）
+    grid_step: f32,
+    /// 画笔预设库
+    brush_presets: Vec<BrushPreset>,
+    /// 预设名输入
+    preset_name: String,
     /// 锁定的图层 id（禁止绘制/滤镜）
     locked_layers: std::collections::HashSet<u32>,
     /// 套索路径（文档坐标）
@@ -587,6 +608,11 @@ impl App {
             locked_layers: std::collections::HashSet::new(),
             groups: Vec::new(),
             new_group_name: "组1".to_owned(),
+            sym_mode: 0,
+            show_grid: false,
+            grid_step: 64.0,
+            brush_presets: Vec::new(),
+            preset_name: "预设1".to_owned(),
             smudge_last: None,
             show_transform: false,
             tr_scale: 100.0,
@@ -659,6 +685,43 @@ impl App {
             self.status = format!("已裁切：{w}×{h}");
         } else {
             self.status = "裁切失败".to_owned();
+        }
+    }
+
+    /// 保存画笔预设（TSV 到数据目录）
+    fn save_presets(&self) {
+        let mut s = String::new();
+        for p in &self.brush_presets {
+            s.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                p.name, p.size, p.hardness, p.opacity, p.tip
+            ));
+        }
+        let _ = std::fs::write(self.data_dir.join("brush_presets.tsv"), s);
+    }
+
+    /// 加载画笔预设
+    fn load_presets(&mut self) {
+        if let Ok(s) = std::fs::read_to_string(self.data_dir.join("brush_presets.tsv")) {
+            for line in s.lines() {
+                let f: Vec<&str> = line.split('\t').collect();
+                if f.len() >= 5 {
+                    if let (Ok(size), Ok(hard), Ok(op), Ok(tip)) = (
+                        f[1].parse::<f32>(),
+                        f[2].parse::<f32>(),
+                        f[3].parse::<f32>(),
+                        f[4].parse::<u8>(),
+                    ) {
+                        self.brush_presets.push(BrushPreset {
+                            name: f[0].to_owned(),
+                            size,
+                            hardness: hard,
+                            opacity: op,
+                            tip,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -894,6 +957,11 @@ impl App {
             locked_layers: std::collections::HashSet::new(),
             groups: Vec::new(),
             new_group_name: "组1".to_owned(),
+            sym_mode: 0,
+            show_grid: false,
+            grid_step: 64.0,
+            brush_presets: Vec::new(),
+            preset_name: "预设1".to_owned(),
             smudge_last: None,
             show_transform: false,
             tr_scale: 100.0,
@@ -1087,6 +1155,39 @@ impl App {
         let x = doc_pt.x.clamp(-m, self.eng.doc.w as f32 + m);
         let y = doc_pt.y.clamp(-m, self.eng.doc.h as f32 + m);
         let (pr, tx, ty) = self.pen_input();
+        // 对称绘制：镜像点（以画布中线为轴）
+        let mut extra: Vec<BrushPoint> = Vec::new();
+        if self.sym_mode != 0 {
+            let cx = self.eng.doc.w as f32 / 2.0;
+            let cy = self.eng.doc.h as f32 / 2.0;
+            if self.sym_mode == 1 || self.sym_mode == 3 {
+                extra.push(BrushPoint {
+                    x: (2.0 * cx - x).clamp(-m, self.eng.doc.w as f32 + m),
+                    y,
+                    pressure: pr,
+                    tilt_x: tx,
+                    tilt_y: ty,
+                });
+            }
+            if self.sym_mode == 2 || self.sym_mode == 3 {
+                extra.push(BrushPoint {
+                    x,
+                    y: (2.0 * cy - y).clamp(-m, self.eng.doc.h as f32 + m),
+                    pressure: pr,
+                    tilt_x: tx,
+                    tilt_y: ty,
+                });
+            }
+            if self.sym_mode == 3 {
+                extra.push(BrushPoint {
+                    x: (2.0 * cx - x).clamp(-m, self.eng.doc.w as f32 + m),
+                    y: (2.0 * cy - y).clamp(-m, self.eng.doc.h as f32 + m),
+                    pressure: pr,
+                    tilt_x: tx,
+                    tilt_y: ty,
+                });
+            }
+        }
         if let Some((idx, sess)) = &mut self.session {
             sess.append(
                 &mut self.eng.doc.layers[*idx].raster,
@@ -1099,6 +1200,9 @@ impl App {
                     tilt_y: ty,
                 }],
             );
+            if !extra.is_empty() {
+                sess.append(&mut self.eng.doc.layers[*idx].raster, None, &extra);
+            }
         }
         self.grow_delta(x, y);
         // 平滑路径跨越上一采样点 → 本帧点，脏区需包含上一段（保证不漏合成）
@@ -1592,6 +1696,27 @@ impl App {
                     }
                     self.refresh_composite();
                 }
+            }
+        }
+
+        // 绘制网格线
+        if self.show_grid && self.eng.doc.w > 0 {
+            let step = self.grid_step.max(4.0);
+            let (dw, dh) = (self.eng.doc.w as f32, self.eng.doc.h as f32);
+            let col = egui::Color32::from_rgba_unmultiplied(120, 160, 220, 90);
+            let mut gx = 0.0f32;
+            while gx <= dw {
+                let a = self.view.doc_to_screen(egui::pos2(gx, 0.0));
+                let b = self.view.doc_to_screen(egui::pos2(gx, dh));
+                ui.painter().line_segment([a, b], egui::Stroke::new(1.0_f32, col));
+                gx += step;
+            }
+            let mut gy = 0.0f32;
+            while gy <= dh {
+                let a = self.view.doc_to_screen(egui::pos2(0.0, gy));
+                let b = self.view.doc_to_screen(egui::pos2(dw, gy));
+                ui.painter().line_segment([a, b], egui::Stroke::new(1.0_f32, col));
+                gy += step;
             }
         }
 
@@ -2185,6 +2310,50 @@ impl App {
                 .text("压感强度")
                 .suffix(" 越小越灵敏"),
         );
+        // 画笔预设库
+        ui.label(egui::RichText::new("预设").strong());
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.preset_name).desired_width(60.0));
+            if ui.button("存为预设").clicked() {
+                let name = self.preset_name.trim().to_owned();
+                if !name.is_empty() {
+                    self.brush_presets.push(BrushPreset {
+                        name,
+                        size: self.brush_size,
+                        hardness: self.brush_hardness,
+                        opacity: self.brush_opacity,
+                        tip: self.tip,
+                    });
+                    self.save_presets();
+                    self.status = "已保存画笔预设".to_owned();
+                }
+            }
+        });
+        let mut apply: Option<usize> = None;
+        let mut remove: Option<usize> = None;
+        for (pi, p) in self.brush_presets.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.small_button(&p.name).clicked() {
+                    apply = Some(pi);
+                }
+                if ui.small_button("×").clicked() {
+                    remove = Some(pi);
+                }
+            });
+        }
+        if let Some(pi) = apply {
+            if let Some(p) = self.brush_presets.get(pi) {
+                self.brush_size = p.size;
+                self.brush_hardness = p.hardness;
+                self.brush_opacity = p.opacity;
+                self.tip = p.tip;
+                self.status = format!("已应用预设 {}", p.name);
+            }
+        }
+        if let Some(pi) = remove {
+            self.brush_presets.remove(pi);
+            self.save_presets();
+        }
         if self.tool == Tool::Wand {
             ui.add(egui::Slider::new(&mut self.wand_tol, 1.0..=120.0).text("魔棒容差"));
         }
@@ -2731,6 +2900,17 @@ impl App {
                 }
             });
             ui.menu_button("视图", |ui| {
+                ui.checkbox(&mut self.show_grid, "显示网格");
+                if self.show_grid {
+                    ui.add(egui::Slider::new(&mut self.grid_step, 8.0..=256.0).text("网格间距"));
+                }
+                ui.separator();
+                ui.label("对称绘制");
+                ui.radio_value(&mut self.sym_mode, 0, "关闭");
+                ui.radio_value(&mut self.sym_mode, 1, "垂直镜像");
+                ui.radio_value(&mut self.sym_mode, 2, "水平镜像");
+                ui.radio_value(&mut self.sym_mode, 3, "双向镜像");
+                ui.separator();
                 if ui.button("适应窗口 (Ctrl+0)").clicked() {
                     self.request_fit = true;
                     ui.close_menu();
@@ -2817,6 +2997,7 @@ impl eframe::App for App {
         }
         // 笔输入捕获层：主窗口就绪后懒创建，每帧同步位置
         if self.frame_count == 1 {
+            self.load_presets();
             startup_log("首帧渲染");
         } else if self.frame_count == 60 {
             startup_log("60 帧稳定");
