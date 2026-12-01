@@ -44,6 +44,23 @@ static MAX_RAW_PRESSURE: AtomicUsize = AtomicUsize::new(0);
 /// 最近一次原始压力（调试）
 static LAST_RAW_PRESSURE: AtomicUsize = AtomicUsize::new(0);
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// 压感曲线指数（由 UI 设置）
+static GAMMA_BITS: AtomicUsize = AtomicUsize::new(0);
+
+/// 设置压感曲线指数（0.4 灵敏 ~ 1.5 平缓）
+pub fn set_gamma(g: f32) {
+    GAMMA_BITS.store(g.clamp(0.2, 3.0).to_bits() as usize, Ordering::Relaxed);
+}
+
+fn gamma() -> f32 {
+    let bits = GAMMA_BITS.load(Ordering::Relaxed) as u32;
+    let g = f32::from_bits(bits);
+    if g > 0.01 {
+        g
+    } else {
+        0.75
+    }
+}
 
 fn log(msg: &str) {
     use std::io::Write;
@@ -225,7 +242,7 @@ pub fn handle_wm_input(lparam: isize) {
             LAST_RAW_PRESSURE.store(press as usize, Ordering::Relaxed);
             // 低压增强曲线（0.75 次方）：轻触也能有响应
             let linear = (press as f32 / max_seen).clamp(0.0, 1.0);
-            let curved = linear.powf(0.75);
+            let curved = linear.powf(gamma());
             // EMA 平滑（0.6 新值 + 0.4 旧值）：避免压力抖动
             let prev = f32::from_bits(PEN_PRESSURE_BITS.load(Ordering::Relaxed) as u32);
             let norm = if prev > 0.0 { prev * 0.4 + curved * 0.6 } else { curved };
