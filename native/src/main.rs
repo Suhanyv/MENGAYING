@@ -37,6 +37,8 @@ enum Tool {
     Hand,
     Zoom,
     RectSel,
+    Lasso,
+    Wand,
     Eyedropper,
     Shape,
     Text,
@@ -53,6 +55,8 @@ impl Tool {
             Tool::Hand => "抓手",
             Tool::Zoom => "缩放",
             Tool::RectSel => "矩形选区",
+            Tool::Lasso => "套索",
+            Tool::Wand => "魔棒",
             Tool::Eyedropper => "吸管",
             Tool::Shape => "形状",
             Tool::Text => "文字",
@@ -224,6 +228,21 @@ struct App {
     last_upload_ms: f32,
     perf_max_ms: f32,
     perf_log_t: std::time::Instant,
+    /// 套索路径（文档坐标）
+    lasso_pts: Vec<(f32, f32)>,
+    /// 魔棒容差
+    wand_tol: f32,
+    /// 滤镜对话框状态
+    show_posterize: bool,
+    posterize_levels: u32,
+    show_threshold: bool,
+    threshold_level: f32,
+    show_levels_dlg: bool,
+    lv_black: f32,
+    lv_white: f32,
+    lv_gamma: f32,
+    show_sharpen: bool,
+    sharpen_amt: f32,
     /// 渐进全量刷新：待处理的起始行（None = 无）
     pending_full_row: Option<u32>,
     split_rebuild_ms: f32,
@@ -537,6 +556,18 @@ impl App {
             perf_max_ms: 0.0,
             perf_log_t: std::time::Instant::now(),
             pending_full_row: None,
+            lasso_pts: Vec::new(),
+            wand_tol: 24.0,
+            show_posterize: false,
+            posterize_levels: 6,
+            show_threshold: false,
+            threshold_level: 128.0,
+            show_levels_dlg: false,
+            lv_black: 0.0,
+            lv_white: 255.0,
+            lv_gamma: 1.0,
+            show_sharpen: false,
+            sharpen_amt: 1.0,
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
             copy_ms: 0.0,
@@ -823,6 +854,18 @@ impl App {
             perf_max_ms: 0.0,
             perf_log_t: std::time::Instant::now(),
             pending_full_row: None,
+            lasso_pts: Vec::new(),
+            wand_tol: 24.0,
+            show_posterize: false,
+            posterize_levels: 6,
+            show_threshold: false,
+            threshold_level: 128.0,
+            show_levels_dlg: false,
+            lv_black: 0.0,
+            lv_white: 255.0,
+            lv_gamma: 1.0,
+            show_sharpen: false,
+            sharpen_amt: 1.0,
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
             copy_ms: 0.0,
@@ -1535,6 +1578,73 @@ impl App {
             }
         }
 
+        // 套索选区
+        if self.tool == Tool::Lasso && primary_ok {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.lasso_pts.clear();
+                if let Some(p) = hover {
+                    self.lasso_pts.push((p.x, p.y));
+                }
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                if let Some(p) = hover {
+                    if self
+                        .lasso_pts
+                        .last()
+                        .map(|(lx, ly)| (p.x - lx).powi(2) + (p.y - ly).powi(2) > 4.0)
+                        .unwrap_or(true)
+                    {
+                        self.lasso_pts.push((p.x, p.y));
+                    }
+                }
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                if self.lasso_pts.len() >= 3 {
+                    let pts = self.lasso_pts.clone();
+                    self.eng.doc.sel_active = true;
+                    selection::lasso(&mut self.eng.doc.selection, SelMode::Replace, &pts);
+                    self.status = "套索选区已创建".to_owned();
+                }
+                self.lasso_pts.clear();
+            }
+            // 套索路径预览
+            if self.lasso_pts.len() >= 2 {
+                let screen: Vec<egui::Pos2> = self
+                    .lasso_pts
+                    .iter()
+                    .map(|(x, y)| self.view.doc_to_screen(egui::pos2(*x, *y)))
+                    .collect();
+                ui.painter().add(egui::Shape::line(
+                    screen,
+                    egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
+                ));
+            }
+        }
+
+        // 魔棒选区
+        if self.tool == Tool::Wand && primary_ok {
+            if resp.clicked_by(egui::PointerButton::Primary) {
+                if let Some(p) = hover {
+                    let (x, y) = (p.x.max(0.0) as u32, p.y.max(0.0) as u32);
+                    let (w, h) = (self.eng.doc.w, self.eng.doc.h);
+                    if x < w && y < h {
+                        let idx = self.active_layer;
+                        let src = self.eng.doc.layers[idx].raster.clone();
+                        self.eng.doc.sel_active = true;
+                        selection::wand(
+                            &mut self.eng.doc.selection,
+                            &src,
+                            x,
+                            y,
+                            self.wand_tol,
+                            true,
+                        );
+                        self.status = format!("魔棒选区已创建（容差 {:.0}）", self.wand_tol);
+                    }
+                }
+            }
+        }
+
         // 形状工具（拖拽预览 + 释放绘制）
         if self.tool == Tool::Shape && primary_ok {
             if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -1833,6 +1943,8 @@ impl App {
             (Tool::Hand, "抓"),
             (Tool::Zoom, "放"),
             (Tool::RectSel, "选"),
+            (Tool::Lasso, "套"),
+            (Tool::Wand, "魔"),
         ];
         for (t, icon) in tools {
             let sel = self.tool == t;
@@ -1963,6 +2075,14 @@ impl App {
             });
         ui.checkbox(&mut self.pressure_size, "压力 → 大小");
         ui.checkbox(&mut self.pressure_opacity, "压力 → 不透明度");
+        ui.add(
+            egui::Slider::new(&mut self.pressure_gamma, 0.4..=1.5)
+                .text("压感强度")
+                .suffix(" 越小越灵敏"),
+        );
+        if self.tool == Tool::Wand {
+            ui.add(egui::Slider::new(&mut self.wand_tol, 1.0..=120.0).text("魔棒容差"));
+        }
         if ui.button("导入笔触图片…").clicked() {
             if let Some(p) = rfd::FileDialog::new()
                 .add_filter("图片", &["png", "jpg", "jpeg"])
@@ -2318,6 +2438,27 @@ impl App {
                 }
                 if ui.button("色相/饱和度…").clicked() {
                     self.show_hsl = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("色阶…").clicked() {
+                    self.show_levels_dlg = true;
+                    ui.close_menu();
+                }
+                if ui.button("阈值…").clicked() {
+                    self.show_threshold = true;
+                    ui.close_menu();
+                }
+                if ui.button("色调分离…").clicked() {
+                    self.show_posterize = true;
+                    ui.close_menu();
+                }
+                if ui.button("锐化…").clicked() {
+                    self.show_sharpen = true;
+                    ui.close_menu();
+                }
+                if ui.button("去色").clicked() {
+                    self.layer_op("去色", |r, m| filters::desaturate(r, m));
                     ui.close_menu();
                 }
             });
@@ -2809,6 +2950,116 @@ impl App {
                 });
             if !open || close {
                 self.show_curve = false;
+            }
+        }
+
+        if self.show_levels_dlg {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("色阶")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.lv_black, 0.0..=254.0).text("黑场"));
+                    ui.add(egui::Slider::new(&mut self.lv_white, 1.0..=255.0).text("白场"));
+                    ui.add(egui::Slider::new(&mut self.lv_gamma, 0.1..=3.0).text("伽马"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let (b, w, g) = (self.lv_black, self.lv_white, self.lv_gamma);
+                            self.layer_op("色阶", move |raster, mask| {
+                                filters::levels(raster, mask, b, w, g);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_levels_dlg = false;
+            }
+        }
+
+        if self.show_threshold {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("阈值")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.threshold_level, 0.0..=255.0).text("阈值"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let lv = self.threshold_level;
+                            self.layer_op("阈值", move |raster, mask| {
+                                filters::threshold(raster, mask, lv);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_threshold = false;
+            }
+        }
+
+        if self.show_posterize {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("色调分离")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.posterize_levels, 2..=32).text("级数"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let lv = self.posterize_levels;
+                            self.layer_op("色调分离", move |raster, mask| {
+                                filters::posterize(raster, mask, lv);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_posterize = false;
+            }
+        }
+
+        if self.show_sharpen {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("锐化")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.sharpen_amt, 0.1..=5.0).text("强度"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let a = self.sharpen_amt;
+                            self.layer_op("锐化", move |raster, mask| {
+                                filters::sharpen(raster, mask, a);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_sharpen = false;
             }
         }
 
