@@ -224,6 +224,8 @@ struct App {
     last_upload_ms: f32,
     perf_max_ms: f32,
     perf_log_t: std::time::Instant,
+    /// 渐进全量刷新：待处理的起始行（None = 无）
+    pending_full_row: Option<u32>,
     split_rebuild_ms: f32,
     #[allow(dead_code)]
     region_loop_ms: f32,
@@ -534,6 +536,7 @@ impl App {
             last_upload_ms: 0.0,
             perf_max_ms: 0.0,
             perf_log_t: std::time::Instant::now(),
+            pending_full_row: None,
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
             copy_ms: 0.0,
@@ -819,6 +822,7 @@ impl App {
             last_upload_ms: 0.0,
             perf_max_ms: 0.0,
             perf_log_t: std::time::Instant::now(),
+            pending_full_row: None,
             split_rebuild_ms: 0.0,
             region_loop_ms: 0.0,
             copy_ms: 0.0,
@@ -952,6 +956,7 @@ impl App {
         self.ink_last = Some(doc_pt);
         self.stroke_delta = None;
         self.last_stroke_pt = Some(doc_pt);
+        self.pending_full_row = None;
         self.grow_delta(doc_pt.x, doc_pt.y);
         // 确保拆分缓存（首笔构建一次，跨笔复用）
         self.ensure_split_cache(idx);
@@ -1167,9 +1172,8 @@ impl App {
         self.stroke_delta = None;
         self.last_stroke_pt = None;
         self.last_change = std::time::Instant::now();
-        // 最终全量显示（保留拆分缓存供下一笔复用）
-        self.eng.refresh_composite();
-        self.tex_dirty = true;
+        // 渐进全量刷新：收笔后分多帧合成（避免大画布一次性卡顿），拆分缓存保留供下一笔复用
+        self.pending_full_row = Some(0);
     }
 
     /// 单图层操作（带历史提交）
@@ -2258,6 +2262,15 @@ impl App {
                     self.show_resize = true;
                     ui.close_menu();
                 }
+                let has_sel = self.eng.doc.selection.any();
+                if ui
+                    .add_enabled(has_sel, egui::Button::new("裁切到选区"))
+                    .on_disabled_hover_text("先用矩形选区框选区域")
+                    .clicked()
+                {
+                    self.crop_to_selection();
+                    ui.close_menu();
+                }
                 if ui.button("向下合并").clicked() && self.active_layer > 0 {
                     self.eng.history.begin(&self.eng.doc);
                     if self.eng.doc.merge_down(self.active_layer) {
@@ -2293,6 +2306,10 @@ impl App {
                 ui.separator();
                 if ui.button("高斯模糊…").clicked() {
                     self.show_blur = true;
+                    ui.close_menu();
+                }
+                if ui.button("色调曲线…").clicked() {
+                    self.show_curve = true;
                     ui.close_menu();
                 }
                 if ui.button("亮度/对比度…").clicked() {
@@ -2478,6 +2495,28 @@ impl eframe::App for App {
             }
         }
 
+        // 渐进全量刷新推进：每帧合成一段（约 1/8 高度）
+        if let Some(row) = self.pending_full_row {
+            let h = self.eng.doc.h;
+            if row >= h {
+                // 全部完成：一次性全量上传（约 5ms）并结束
+                self.upload_tex(ctx);
+                self.pending_full_row = None;
+            } else {
+                let stripe = (h / 8).max(64);
+                let y1 = (row + stripe).min(h);
+                self.eng.doc.composite_region_into(
+                    0,
+                    self.eng.doc.layers.len(),
+                    &mut self.eng.out_rgba,
+                    row,
+                    y1,
+                );
+                self.pending_full_row = Some(y1);
+                self.tex_dirty = true;
+                ctx.request_repaint();
+            }
+        }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let name = self
@@ -2737,6 +2776,39 @@ impl App {
                 });
             if !open || close {
                 self.show_blur = false;
+            }
+        }
+
+        if self.show_curve {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("色调曲线")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.curve_shadows, -100.0..=100.0).text("阴影"));
+                    ui.add(egui::Slider::new(&mut self.curve_midtones, -100.0..=100.0).text("中间调"));
+                    ui.add(egui::Slider::new(&mut self.curve_highlights, -100.0..=100.0).text("高光"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let (s, m2, hh) = (
+                                self.curve_shadows,
+                                self.curve_midtones,
+                                self.curve_highlights,
+                            );
+                            self.layer_op("色调曲线", move |raster, mask| {
+                                filters::tone_curve(raster, mask, s, m2, hh);
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_curve = false;
             }
         }
 
