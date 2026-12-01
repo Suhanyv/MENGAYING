@@ -148,6 +148,34 @@ impl Document {
         }
     }
 
+    /// 按行区间合成（渐进全量刷新用）：只处理 y0..y1 行
+    pub fn composite_region_into(
+        &self,
+        from: usize,
+        to: usize,
+        out: &mut Raster,
+        y0: u32,
+        y1: u32,
+    ) {
+        let y1 = y1.min(self.h);
+        let y0 = y0.min(y1);
+        if y1 <= y0 {
+            return;
+        }
+        // 区间清零
+        let stride = self.w as usize * 4;
+        for y in y0..y1 {
+            let start = y as usize * stride;
+            out.px[start..start + stride].fill(0);
+        }
+        let to = to.min(self.layers.len());
+        for l in &self.layers[from.min(self.layers.len())..to] {
+            if l.visible {
+                composite::over_layer_region(out, l, 0, y0, self.w, y1);
+            }
+        }
+    }
+
     /// 降采样合成进缩小缓冲（out 为缩小网格，按整数倍最近邻采样；笔画低分辨率预览用）
     pub fn composite_range_scaled_into(
         &self,
@@ -279,6 +307,27 @@ impl Document {
         self.w = w;
         self.h = h;
         true
+    }
+    /// 整幅翻转（水平/垂直）：图层、蒙版、选区同步
+    pub fn flip_document(&mut self, horizontal: bool) {
+        for l in self.layers.iter_mut() {
+            if horizontal {
+                crate::transform::flip_h(&mut l.raster);
+                if let Some(m) = l.mask.as_mut() {
+                    crate::transform::flip_mask_h(m);
+                }
+            } else {
+                crate::transform::flip_v(&mut l.raster);
+                if let Some(m) = l.mask.as_mut() {
+                    crate::transform::flip_mask_v(m);
+                }
+            }
+        }
+        if horizontal {
+            crate::transform::flip_mask_h(&mut self.selection);
+        } else {
+            crate::transform::flip_mask_v(&mut self.selection);
+        }
     }
 }
 
