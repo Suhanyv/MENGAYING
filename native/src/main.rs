@@ -133,6 +133,8 @@ struct App {
     pressure_size: bool,
     pressure_opacity: bool,
     pressure_curve: u8,
+    /// 压感强度曲线指数（0.4=更灵敏 1.0=线性）
+    pressure_gamma: f32,
     tip: u8,
     active_layer: usize,
     tex: Option<egui::TextureHandle>,
@@ -168,6 +170,10 @@ struct App {
     resize_w: u32,
     resize_h: u32,
     show_blur: bool,
+    show_curve: bool,
+    curve_shadows: f32,
+    curve_midtones: f32,
+    curve_highlights: f32,
     blur_r: f32,
     show_bc: bool,
     bc_b: f32,
@@ -452,6 +458,7 @@ impl App {
             pressure_size: true,
             pressure_opacity: true,
             pressure_curve: 0,
+            pressure_gamma: 0.75,
             tip: 0,
             active_layer: 0,
             tex: None,
@@ -482,6 +489,10 @@ impl App {
             resize_w: 0,
             resize_h: 0,
             show_blur: false,
+            show_curve: false,
+            curve_shadows: 0.0,
+            curve_midtones: 0.0,
+            curve_highlights: 0.0,
             blur_r: 5.0,
             show_bc: false,
             bc_b: 0.0,
@@ -701,6 +712,7 @@ impl App {
             pressure_size: self.pressure_size,
             pressure_opacity: self.pressure_opacity,
             pressure_curve: self.pressure_curve,
+            pressure_gamma: self.pressure_gamma,
             tip: self.tip,
             active_layer: 0,
             tex: None,
@@ -731,6 +743,10 @@ impl App {
             resize_w: 0,
             resize_h: 0,
             show_blur: false,
+            show_curve: false,
+            curve_shadows: 0.0,
+            curve_midtones: 0.0,
+            curve_highlights: 0.0,
             blur_r: 5.0,
             show_bc: false,
             bc_b: 0.0,
@@ -2378,6 +2394,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
         self.frame_count += 1;
+        // 压感曲线同步给原始报文解析器
+        rawpen::set_gamma(self.pressure_gamma);
         // 窗口句柄就绪后由 UI 线程挂载子类（SetWindowSubclass 必须在窗口所属线程调用）
         {
             let h = rawpen::MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) as isize;
@@ -2999,6 +3017,9 @@ fn run_selftest() -> i32 {
     let before2 = raster.px.clone();
     mengaying_engine::filters::brightness_contrast(&mut raster, None, 20.0, 10.0);
     check!("亮度对比度", raster.px != before2);
+    let mut curve_raster = Raster::filled(64, 64, Rgba::new(100, 100, 100, 255));
+    mengaying_engine::filters::tone_curve(&mut curve_raster, None, 20.0, 0.0, 0.0);
+    check!("色调曲线（阴影提亮）", curve_raster.get(10, 10).r > 100);
     let mut color_raster = Raster::filled(64, 64, Rgba::new(200, 60, 60, 255));
     mengaying_engine::filters::hue_saturation(&mut color_raster, None, 120.0, 0.0, 0.0);
     check!("HSL 调整", color_raster.get(10, 10).r < 150);
