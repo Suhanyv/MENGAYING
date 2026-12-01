@@ -561,6 +561,37 @@ impl App {
         }
     }
 
+    /// 裁切到选区边界
+    fn crop_to_selection(&mut self) {
+        let Some((x0, y0, x1, y1)) = self.eng.doc.selection.bounds() else {
+            self.status = "没有选区：先用矩形选区框选".to_owned();
+            return;
+        };
+        let w = x1.saturating_sub(x0) + 1;
+        let h = y1.saturating_sub(y0) + 1;
+        if w < 2 || h < 2 {
+            self.status = "选区太小".to_owned();
+            return;
+        }
+        self.eng.history.begin(&self.eng.doc);
+        if self.eng.doc.crop(x0, y0, w, h) {
+            if self.eng.history.commit("裁切".to_owned(), &self.eng.doc) {
+                self.dirty = true;
+            }
+            self.eng.reset_buffers();
+            self.eng.comp_cache = None;
+            self.eng.doc_version = 0;
+            self.tex = None;
+            self.tex_dirty = true;
+            self.fitted = false;
+            self.active_layer = self.active_layer.min(self.eng.doc.layers.len().saturating_sub(1));
+            self.refresh_composite();
+            self.status = format!("已裁切：{w}×{h}");
+        } else {
+            self.status = "裁切失败".to_owned();
+        }
+    }
+
     fn refresh_composite(&mut self) {
         self.eng.refresh_composite();
         // 全量复合后拆分缓存失效（版本未变，手动清）
