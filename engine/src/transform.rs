@@ -150,3 +150,87 @@ pub fn flip_mask_v(mask: &mut Mask) {
         }
     }
 }
+
+/// 涂抹工具：把上一点圆盘内的颜色沿笔画方向拖到这个点
+pub fn smudge_segment(
+    raster: &mut Raster,
+    mask: Option<&Mask>,
+    from: (f32, f32),
+    to: (f32, f32),
+    radius: f32,
+    strength: f32,
+) {
+    let r = radius.max(0.5);
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.01 {
+        return;
+    }
+    let step = len.min(r * 0.5);
+    let ux = dx / len * step;
+    let uy = dy / len * step;
+    // 采样快照（含边缘余量，避免拖影反馈）
+    let margin = r.ceil() as i64 + 2;
+    let x0 = (to.0 - margin as f32).floor() as i64;
+    let y0 = (to.1 - margin as f32).floor() as i64;
+    let x1 = (to.0 + margin as f32).ceil() as i64;
+    let y1 = (to.1 + margin as f32).ceil() as i64;
+    let cw = (x1 - x0 + 1).max(1) as usize;
+    let ch = (y1 - y0 + 1).max(1) as usize;
+    let mut snap = vec![0u8; cw * ch * 4];
+    let (w, h) = (raster.w as i64, raster.h as i64);
+    for yy in 0..ch as i64 {
+        for xx in 0..cw as i64 {
+            let sx = x0 + xx;
+            let sy = y0 + yy;
+            if sx >= 0 && sy >= 0 && sx < w && sy < h {
+                let src_i = ((sy * w + sx) * 4) as usize;
+                let dst_i = ((yy * cw as i64 + xx) * 4) as usize;
+                snap[dst_i..dst_i + 4].copy_from_slice(&raster.px[src_i..src_i + 4]);
+            }
+        }
+    }
+    let sample = |px: i64, py: i64| -> [u8; 4] {
+        let sx = px - x0;
+        let sy = py - y0;
+        if sx < 0 || sy < 0 || sx >= cw as i64 || sy >= ch as i64 {
+            return [0, 0, 0, 0];
+        }
+        let i = ((sy * cw as i64 + sx) * 4) as usize;
+        [snap[i], snap[i + 1], snap[i + 2], snap[i + 3]]
+    };
+    let r_i = r.ceil() as i64;
+    let cx = to.0 as i64;
+    let cy = to.1 as i64;
+    let r2 = r * r;
+    for py in (cy - r_i).max(0)..=(cy + r_i).min(h - 1) {
+        for px in (cx - r_i).max(0)..=(cx + r_i).min(w - 1) {
+            if let Some(mk) = mask {
+                if !mk.get(px as u32, py as u32) {
+                    continue;
+                }
+            }
+            let fx = px as f32 - to.0;
+            let fy = py as f32 - to.1;
+            let d2 = fx * fx + fy * fy;
+            if d2 > r2 {
+                continue;
+            }
+            let falloff = 1.0 - (d2.sqrt() / r).powi(2);
+            let k = (strength * falloff).clamp(0.0, 1.0);
+            if k <= 0.001 {
+                continue;
+            }
+            let s = sample(
+                (px as f32 - ux).round() as i64,
+                (py as f32 - uy).round() as i64,
+            );
+            let di = ((py * w + px) * 4) as usize;
+            for c in 0..4 {
+                let old = raster.px[di + c] as f32;
+                raster.px[di + c] = (old + (s[c] as f32 - old) * k).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
