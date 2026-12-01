@@ -228,6 +228,8 @@ struct App {
     last_upload_ms: f32,
     perf_max_ms: f32,
     perf_log_t: std::time::Instant,
+    /// 锁定的图层 id（禁止绘制/滤镜）
+    locked_layers: std::collections::HashSet<u32>,
     /// 套索路径（文档坐标）
     lasso_pts: Vec<(f32, f32)>,
     /// 魔棒容差
@@ -557,6 +559,7 @@ impl App {
             perf_log_t: std::time::Instant::now(),
             pending_full_row: None,
             lasso_pts: Vec::new(),
+            locked_layers: std::collections::HashSet::new(),
             wand_tol: 24.0,
             show_posterize: false,
             posterize_levels: 6,
@@ -855,6 +858,7 @@ impl App {
             perf_log_t: std::time::Instant::now(),
             pending_full_row: None,
             lasso_pts: Vec::new(),
+            locked_layers: std::collections::HashSet::new(),
             wand_tol: 24.0,
             show_posterize: false,
             posterize_levels: 6,
@@ -975,6 +979,11 @@ impl App {
     }
 
     fn stroke_begin(&mut self, doc_pt: egui::Pos2) {
+        let lid = self.eng.doc.layers[self.active_layer].id;
+        if self.locked_layers.contains(&lid) {
+            self.status = "图层已锁定，无法绘制".to_owned();
+            return;
+        }
         let idx = self.active_layer;
         // 每笔重建低分辨率底衬缓存（保证与当前图层可见性/内容一致）
         self.stroke_base = None;
@@ -1221,6 +1230,11 @@ impl App {
 
     /// 单图层操作（带历史提交）
     fn layer_op(&mut self, name: &str, f: impl FnOnce(&mut Raster, Option<&Mask>)) {
+        let lid = self.eng.doc.layers[self.active_layer].id;
+        if self.locked_layers.contains(&lid) {
+            self.status = "图层已锁定，无法编辑".to_owned();
+            return;
+        }
         self.eng.history.cancel();
         self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
         let idx = self.active_layer;
@@ -2191,6 +2205,22 @@ impl App {
                         self.eng.doc.layers[i].visible = vis;
                         self.refresh_composite();
                     }
+                    // 图层锁定
+                    let lid = self.eng.doc.layers[i].id;
+                    let mut locked = self.locked_layers.contains(&lid);
+                    if ui
+                        .add(egui::Button::new(if locked { "锁" } else { "开" }).frame(false))
+                        .on_hover_text(if locked { "点击解锁" } else { "点击锁定（禁止绘制/滤镜）" })
+                        .clicked()
+                    {
+                        locked = !locked;
+                        if locked {
+                            self.locked_layers.insert(lid);
+                        } else {
+                            self.locked_layers.remove(&lid);
+                        }
+                        self.status = if locked { "图层已锁定".to_owned() } else { "图层已解锁".to_owned() };
+                    }
                     let txt = if sel {
                         egui::RichText::new(&name).strong().color(egui::Color32::from_rgb(130, 170, 255))
                     } else {
@@ -2380,6 +2410,28 @@ impl App {
                     self.resize_w = self.eng.doc.w;
                     self.resize_h = self.eng.doc.h;
                     self.show_resize = true;
+                    ui.close_menu();
+                }
+                if ui.button("水平翻转画布").clicked() {
+                    self.eng.history.begin(&self.eng.doc);
+                    self.eng.doc.flip_document(true);
+                    if self.eng.history.commit("水平翻转".to_owned(), &self.eng.doc) {
+                        self.dirty = true;
+                    }
+                    self.refresh_composite();
+                    self.tex_dirty = true;
+                    self.status = "画布已水平翻转".to_owned();
+                    ui.close_menu();
+                }
+                if ui.button("垂直翻转画布").clicked() {
+                    self.eng.history.begin(&self.eng.doc);
+                    self.eng.doc.flip_document(false);
+                    if self.eng.history.commit("垂直翻转".to_owned(), &self.eng.doc) {
+                        self.dirty = true;
+                    }
+                    self.refresh_composite();
+                    self.tex_dirty = true;
+                    self.status = "画布已垂直翻转".to_owned();
                     ui.close_menu();
                 }
                 let has_sel = self.eng.doc.selection.any();
@@ -3371,6 +3423,17 @@ fn run_selftest() -> i32 {
     let before2 = raster.px.clone();
     mengaying_engine::filters::brightness_contrast(&mut raster, None, 20.0, 10.0);
     check!("亮度对比度", raster.px != before2);
+    // 翻转测试
+    {
+        let mut fr = Raster::filled(4, 1, Rgba::new(0, 0, 0, 255));
+        fr.set(0, 0, Rgba::new(255, 0, 0, 255));
+        mengaying_engine::transform::flip_h(&mut fr);
+        check!("翻转（水平）", fr.get(3, 0).r == 255);
+        let mut fv = Raster::filled(1, 4, Rgba::new(0, 0, 0, 255));
+        fv.set(0, 0, Rgba::new(0, 255, 0, 255));
+        mengaying_engine::transform::flip_v(&mut fv);
+        check!("翻转测试（垂直）", fv.get(0, 3).g == 255);
+    }
     let mut curve_raster = Raster::filled(64, 64, Rgba::new(100, 100, 100, 255));
     mengaying_engine::filters::tone_curve(&mut curve_raster, None, 20.0, 0.0, 0.0);
     check!("色调曲线（阴影提亮）", curve_raster.get(10, 10).r > 100);
