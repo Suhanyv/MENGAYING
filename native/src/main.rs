@@ -25,6 +25,17 @@ use mengaying_engine::selection::{self, SelMode};
 use mengaying_engine::types::Rgba;
 use mengaying_engine::Engine;
 
+// ================= 图层组 =================
+
+#[derive(Clone, Default)]
+struct LayerGroup {
+    name: String,
+    /// 成员图层 id
+    ids: Vec<u32>,
+    /// 组可见
+    visible: bool,
+}
+
 // ================= 工具 =================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +50,7 @@ enum Tool {
     RectSel,
     Lasso,
     Wand,
+    Smudge,
     Eyedropper,
     Shape,
     Text,
@@ -57,6 +69,7 @@ impl Tool {
             Tool::RectSel => "矩形选区",
             Tool::Lasso => "套索",
             Tool::Wand => "魔棒",
+            Tool::Smudge => "涂抹",
             Tool::Eyedropper => "吸管",
             Tool::Shape => "形状",
             Tool::Text => "文字",
@@ -228,6 +241,18 @@ struct App {
     last_upload_ms: f32,
     perf_max_ms: f32,
     perf_log_t: std::time::Instant,
+    /// 涂抹工具上一次位置（文档坐标）
+    smudge_last: Option<egui::Pos2>,
+    /// 自由变换参数
+    show_transform: bool,
+    tr_scale: f32,
+    tr_rotate: f32,
+    tr_tx: f32,
+    tr_ty: f32,
+    /// 图层组
+    groups: Vec<LayerGroup>,
+    /// 新建组名输入
+    new_group_name: String,
     /// 锁定的图层 id（禁止绘制/滤镜）
     locked_layers: std::collections::HashSet<u32>,
     /// 套索路径（文档坐标）
@@ -560,6 +585,14 @@ impl App {
             pending_full_row: None,
             lasso_pts: Vec::new(),
             locked_layers: std::collections::HashSet::new(),
+            groups: Vec::new(),
+            new_group_name: "组1".to_owned(),
+            smudge_last: None,
+            show_transform: false,
+            tr_scale: 100.0,
+            tr_rotate: 0.0,
+            tr_tx: 0.0,
+            tr_ty: 0.0,
             wand_tol: 24.0,
             show_posterize: false,
             posterize_levels: 6,
@@ -859,6 +892,14 @@ impl App {
             pending_full_row: None,
             lasso_pts: Vec::new(),
             locked_layers: std::collections::HashSet::new(),
+            groups: Vec::new(),
+            new_group_name: "组1".to_owned(),
+            smudge_last: None,
+            show_transform: false,
+            tr_scale: 100.0,
+            tr_rotate: 0.0,
+            tr_tx: 0.0,
+            tr_ty: 0.0,
             wand_tol: 24.0,
             show_posterize: false,
             posterize_levels: 6,
@@ -1592,6 +1633,55 @@ impl App {
             }
         }
 
+        // 涂抹工具
+        if self.tool == Tool::Smudge && primary_ok {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.smudge_last = hover;
+                let lid = self.eng.doc.layers[self.active_layer].id;
+                if self.locked_layers.contains(&lid) {
+                    self.status = "图层已锁定，无法涂抹".to_owned();
+                } else {
+                    self.eng.history.begin_layer(&self.eng.doc, self.active_layer);
+                }
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                if let (Some(prev), Some(cur)) = (self.smudge_last, hover) {
+                    let lid = self.eng.doc.layers[self.active_layer].id;
+                    if !self.locked_layers.contains(&lid) {
+                        let r = (self.brush_size * 0.5).max(1.0);
+                        let strength = (self.brush_opacity * 0.8).clamp(0.05, 0.95);
+                        let idx = self.active_layer;
+                        mengaying_engine::transform::smudge_segment(
+                            &mut self.eng.doc.layers[idx].raster,
+                            None,
+                            (prev.x, prev.y),
+                            (cur.x, cur.y),
+                            r,
+                            strength,
+                        );
+                        // 局部刷新
+                        let r2 = r + 2.0;
+                        let bbox = [
+                            (cur.x - r2).floor() as i32,
+                            (cur.y - r2).floor() as i32,
+                            (cur.x + r2).ceil() as i32,
+                            (cur.y + r2).ceil() as i32,
+                        ];
+                        self.refresh_split_region(idx, bbox);
+                        self.tex_dirty = true;
+                    }
+                    self.smudge_last = Some(cur);
+                }
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                self.smudge_last = None;
+                if self.eng.history.commit("涂抹".to_owned(), &self.eng.doc) {
+                    self.dirty = true;
+                }
+                self.pending_full_row = Some(0);
+            }
+        }
+
         // 套索选区
         if self.tool == Tool::Lasso && primary_ok {
             if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -1959,6 +2049,7 @@ impl App {
             (Tool::RectSel, "选"),
             (Tool::Lasso, "套"),
             (Tool::Wand, "魔"),
+            (Tool::Smudge, "涂"),
         ];
         for (t, icon) in tools {
             let sel = self.tool == t;
@@ -2194,6 +2285,74 @@ impl App {
                 self.refresh_composite();
             }
         });
+        // 图层组：新建 / 解散 / 组显隐
+        {
+            let mut create = false;
+            let mut join = false;
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_group_name).desired_width(70.0));
+                if ui.button("新建组").on_hover_text("把当前图层放进新组").clicked() {
+                    create = true;
+                }
+                if !self.groups.is_empty() && ui.button("加入当前层").clicked() {
+                    join = true;
+                }
+            });
+            let mut toggle: Option<(usize, bool)> = None;
+            let mut remove: Option<usize> = None;
+            for (gi, g) in self.groups.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let mut vis = g.visible;
+                    if ui.checkbox(&mut vis, "").changed() {
+                        toggle = Some((gi, vis));
+                    }
+                    ui.label(egui::RichText::new(format!("{}（{} 层）", g.name, g.ids.len())).strong());
+                    if ui.small_button("解散").clicked() {
+                        remove = Some(gi);
+                    }
+                });
+            }
+            if create {
+                let lid = self.eng.doc.layers[self.active_layer].id;
+                let name = self.new_group_name.trim().to_owned();
+                let name = if name.is_empty() {
+                    format!("组{}", self.groups.len() + 1)
+                } else {
+                    name
+                };
+                self.groups.push(LayerGroup {
+                    name,
+                    ids: vec![lid],
+                    visible: true,
+                });
+                self.status = "已创建图层组".to_owned();
+            }
+            if join {
+                let lid = self.eng.doc.layers[self.active_layer].id;
+                if let Some(g) = self.groups.last_mut() {
+                    if !g.ids.contains(&lid) {
+                        g.ids.push(lid);
+                    }
+                }
+                self.status = "已加入组".to_owned();
+            }
+            if let Some((gi, vis)) = toggle {
+                if let Some(g) = self.groups.get_mut(gi) {
+                    g.visible = vis;
+                    let ids = g.ids.clone();
+                    for l in self.eng.doc.layers.iter_mut() {
+                        if ids.contains(&l.id) {
+                            l.visible = vis;
+                        }
+                    }
+                }
+                self.refresh_composite();
+            }
+            if let Some(gi) = remove {
+                self.groups.remove(gi);
+                self.status = "已解散组".to_owned();
+            }
+        }
         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
             for i in (0..self.eng.doc.layers.len()).rev() {
                 let name = self.eng.doc.layers[i].name.clone();
@@ -2226,6 +2385,11 @@ impl App {
                     } else {
                         egui::RichText::new(&name)
                     };
+                    // 所属组标签
+                    let lid_tag = self.eng.doc.layers[i].id;
+                    if let Some(g) = self.groups.iter().find(|g| g.ids.contains(&lid_tag)) {
+                        ui.label(egui::RichText::new(format!("[{}]", g.name)).weak().small());
+                    }
                     if ui.selectable_label(sel, txt).clicked() {
                         self.active_layer = i;
                     }
@@ -2421,6 +2585,10 @@ impl App {
                     self.refresh_composite();
                     self.tex_dirty = true;
                     self.status = "画布已水平翻转".to_owned();
+                    ui.close_menu();
+                }
+                if ui.button("自由变换…").clicked() {
+                    self.show_transform = true;
                     ui.close_menu();
                 }
                 if ui.button("垂直翻转画布").clicked() {
@@ -3005,6 +3173,43 @@ impl App {
             }
         }
 
+        if self.show_transform {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("自由变换")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(&mut self.tr_scale, 10.0..=400.0).text("缩放 %"));
+                    ui.add(egui::Slider::new(&mut self.tr_rotate, -180.0..=180.0).text("旋转 °"));
+                    ui.add(egui::Slider::new(&mut self.tr_tx, -800.0..=800.0).text("水平位移"));
+                    ui.add(egui::Slider::new(&mut self.tr_ty, -800.0..=800.0).text("垂直位移"));
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let (sc, rot, tx, ty) = (
+                                self.tr_scale / 100.0,
+                                self.tr_rotate.to_radians(),
+                                self.tr_tx,
+                                self.tr_ty,
+                            );
+                            let (cx, cy) = (self.eng.doc.w as f32 / 2.0, self.eng.doc.h as f32 / 2.0);
+                            self.layer_op("自由变换", move |raster, mask| {
+                                mengaying_engine::transform::transform(
+                                    raster, mask, cx, cy, sc, sc, rot, tx, ty,
+                                );
+                            });
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_transform = false;
+            }
+        }
         if self.show_levels_dlg {
             let mut open = true;
             let mut close = false;
@@ -3423,6 +3628,18 @@ fn run_selftest() -> i32 {
     let before2 = raster.px.clone();
     mengaying_engine::filters::brightness_contrast(&mut raster, None, 20.0, 10.0);
     check!("亮度对比度", raster.px != before2);
+    // 涂抹测试：红蓝交界拖动后应出现中间色
+    {
+        let mut sm = Raster::filled(64, 64, Rgba::new(255, 0, 0, 255));
+        for y in 0..64 {
+            for x in 32..64 {
+                sm.set(x, y, Rgba::new(0, 0, 255, 255));
+            }
+        }
+        mengaying_engine::transform::smudge_segment(&mut sm, None, (30.0, 32.0), (36.0, 32.0), 8.0, 0.9);
+        let p = sm.get(33, 32);
+        check!("涂抹（拖色）", p.r > 0 && p.b > 0);
+    }
     // 翻转测试
     {
         let mut fr = Raster::filled(4, 1, Rgba::new(0, 0, 0, 255));
