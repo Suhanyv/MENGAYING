@@ -124,6 +124,12 @@ enum EntryKind {
         /// before ⊕ after 的 RLE（对称：两次 XOR 往返）
         diff_rle: Vec<u8>,
     },
+    /// 图层蒙版快照（灰度 RLE，撤销/重做各自恢复）
+    Mask {
+        layer: usize,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    },
 }
 
 impl EntryKind {
@@ -136,6 +142,9 @@ impl EntryKind {
                 diff_rle,
                 ..
             } => meta_before.len() + meta_after.len() + diff_rle.len(),
+            EntryKind::Mask {
+                before, after, ..
+            } => before.len() + after.len(),
         }
     }
 }
@@ -150,6 +159,8 @@ enum Pending {
     None,
     Full(Vec<u8>),
     Layer { layer: usize, meta: Vec<u8>, rle: Vec<u8> },
+    /// 蒙版快照（灰度 RLE）
+    Mask { layer: usize, rle: Vec<u8> },
 }
 
 pub struct History {
@@ -197,6 +208,26 @@ impl History {
             meta: DocMeta::from_doc(doc).to_bytes(),
             rle: doc.layers[layer].raster.encode_rle(),
         };
+    }
+
+    /// 蒙版快照（在蒙版上绘制）
+    pub fn begin_mask(&mut self, doc: &Document, layer: usize) {
+        if !matches!(self.pending, Pending::None) {
+            return;
+        }
+        if layer >= doc.layers.len() {
+            self.begin(doc);
+            return;
+        }
+        match doc.layers[layer].mask.as_ref() {
+            Some(m) => {
+                self.pending = Pending::Mask {
+                    layer,
+                    rle: crate::mask::encode_rle_bytes(&m.data),
+                };
+            }
+            None => self.begin(doc),
+        }
     }
 
     /// 操作后调用：若状态有变化则入栈
@@ -263,6 +294,27 @@ impl History {
                 });
                 true
             }
+            Pending::Mask { layer, rle } => {
+                if layer >= doc.layers.len() {
+                    return false;
+                }
+                let Some(mask) = doc.layers[layer].mask.as_ref() else {
+                    return false;
+                };
+                let after = crate::mask::encode_rle_bytes(&mask.data);
+                if rle == after {
+                    return false;
+                }
+                self.push(Entry {
+                    label,
+                    kind: EntryKind::Mask {
+                        layer,
+                        before: rle,
+                        after,
+                    },
+                });
+                true
+            }
             Pending::None => false,
         }
     }
@@ -304,6 +356,13 @@ impl History {
                     }
                 }
             }
+            Pending::Mask { layer, rle } => {
+                if layer < doc.layers.len() {
+                    if let Some(m) = doc.layers[layer].mask.as_mut() {
+                        crate::mask::decode_rle_bytes(&rle, &mut m.data);
+                    }
+                }
+            }
             Pending::None => {}
         }
     }
@@ -320,6 +379,7 @@ impl History {
                     before: doc.to_bytes(),
                 },
                 EntryKind::Layer { .. } => e.kind.clone(),
+                EntryKind::Mask { .. } => e.kind.clone(),
             };
             self.total_bytes += kind.bytes();
             self.redo.push(Entry { label: e.label, kind });
@@ -344,6 +404,7 @@ impl History {
                     before: doc.to_bytes(),
                 },
                 EntryKind::Layer { .. } => e.kind.clone(),
+                EntryKind::Mask { .. } => e.kind.clone(),
             };
             self.total_bytes += kind.bytes();
             self.undo.push(Entry { label: e.label, kind });
@@ -432,6 +493,15 @@ impl Entry {
                 }
                 Self::apply_diff(doc, *layer, diff_rle)
             }
+            EntryKind::Mask { layer, before, .. } => {
+                if *layer >= doc.layers.len() {
+                    return false;
+                }
+                let Some(m) = doc.layers[*layer].mask.as_mut() else {
+                    return false;
+                };
+                crate::mask::decode_rle_bytes(before, &mut m.data)
+            }
         }
     }
 
@@ -455,6 +525,15 @@ impl Entry {
                     m.apply(doc);
                 }
                 Self::apply_diff(doc, *layer, diff_rle)
+            }
+            EntryKind::Mask { layer, after, .. } => {
+                if *layer >= doc.layers.len() {
+                    return false;
+                }
+                let Some(m) = doc.layers[*layer].mask.as_mut() else {
+                    return false;
+                };
+                crate::mask::decode_rle_bytes(after, &mut m.data)
             }
         }
     }
