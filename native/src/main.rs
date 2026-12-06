@@ -284,6 +284,8 @@ struct App {
     sym_mode: u8,
     /// 是否在蒙版上绘制
     paint_mask: bool,
+    /// 整笔累积包围盒（蒙版收笔用）
+    stroke_bbox: Option<[i32; 4]>,
     /// 蒙版笔画工作缓冲
     mask_work: Option<Raster>,
     /// 笔画前的蒙版快照
@@ -641,6 +643,7 @@ impl App {
             brush_spacing: 0.15,
             brush_jitter: 0.0,
             paint_mask: false,
+            stroke_bbox: None,
             mask_work: None,
             mask_before: None,
             grid_step: 64.0,
@@ -1050,6 +1053,7 @@ impl App {
             brush_spacing: 0.15,
             brush_jitter: 0.0,
             paint_mask: false,
+            stroke_bbox: None,
             mask_work: None,
             mask_before: None,
             grid_step: 64.0,
@@ -1194,11 +1198,12 @@ impl App {
         self.stroke_merged = None;
         self.stroke_idx = usize::MAX;
         self.stroke_pts_total = 1;
+        self.stroke_bbox = None;
         self.eng.history.cancel();
-        // 蒙版绘制：整幅快照 + 工作缓冲
+        // 蒙版绘制：蒙版级快照 + 工作缓冲
         let painting_mask = self.paint_mask && self.eng.doc.layers[idx].mask.is_some();
         if painting_mask {
-            self.eng.history.begin(&self.eng.doc);
+            self.eng.history.begin_mask(&self.eng.doc, idx);
             self.mask_before = self.eng.doc.layers[idx].mask.clone();
             let (w, h) = (self.eng.doc.w, self.eng.doc.h);
             match self.mask_work.as_mut() {
@@ -1256,6 +1261,16 @@ impl App {
                 cur[3] = cur[3].max(b[3] as i32);
             }
             None => self.stroke_delta = Some([b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]),
+        }
+        // 整笔累积（蒙版收笔时只处理这段）
+        match &mut self.stroke_bbox {
+            Some(cur) => {
+                cur[0] = cur[0].min(b[0] as i32);
+                cur[1] = cur[1].min(b[1] as i32);
+                cur[2] = cur[2].max(b[2] as i32);
+                cur[3] = cur[3].max(b[3] as i32);
+            }
+            None => self.stroke_bbox = Some([b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]),
         }
     }
 
@@ -1348,9 +1363,10 @@ impl App {
             }
             self.mask_work = work;
         }
-        // 蒙版绘制：把工作缓冲的覆盖度实时映射到蒙版
+        // 蒙版绘制：把工作缓冲的覆盖度实时映射到蒙版（仅脏区，避免全图遍历）
         if self.mask_work.is_some() && self.mask_before.is_some() {
-            self.apply_mask_work(None);
+            let bbox = self.stroke_delta;
+            self.apply_mask_work(bbox);
         }
         self.grow_delta(x, y);
         // 平滑路径跨越上一采样点 → 本帧点，脏区需包含上一段（保证不漏合成）
@@ -1559,6 +1575,7 @@ impl App {
             self.mask_work = work;
             let mask_stroke = self.mask_before.is_some();
             if mask_stroke {
+                // 收笔做一次全图兜底（保证最终结果完全正确；只在收笔时一次）
                 self.apply_mask_work(None);
             }
             let label = if mask_stroke { "蒙版" } else { "画笔" };
@@ -4126,6 +4143,33 @@ fn run_selftest() -> i32 {
     let mut curve_raster = Raster::filled(64, 64, Rgba::new(100, 100, 100, 255));
     mengaying_engine::filters::tone_curve(&mut curve_raster, None, 20.0, 0.0, 0.0);
     check!("色调曲线（阴影提亮）", curve_raster.get(10, 10).r > 100);
+    // 蒙版历史（撤销/重做）
+    {
+        let mut md = Document::new(32, 32, Rgba::new(255, 255, 255, 255));
+        let mut mk = Mask::new(32, 32);
+        mk.set_all();
+        md.layers[0].mask = Some(mk);
+        let mut hist = History::new(20);
+        hist.begin_mask(&md, 0);
+        if let Some(m) = md.layers[0].mask.as_mut() {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let i = m.idx(x, y);
+                    m.data[i] = 0;
+                }
+            }
+        }
+        let committed = hist.commit("蒙版".to_owned(), &md);
+        let hidden = md.layers[0].mask.as_ref().map(|m| m.value(1, 1) == 0).unwrap_or(false);
+        let undone = hist.undo(&mut md);
+        let restored = md.layers[0].mask.as_ref().map(|m| m.value(1, 1) == 255).unwrap_or(false);
+        let redone = hist.redo(&mut md);
+        let hidden2 = md.layers[0].mask.as_ref().map(|m| m.value(1, 1) == 0).unwrap_or(false);
+        check!(
+            "蒙版历史（撤销/重做）",
+            committed && hidden && undone && restored && redone && hidden2
+        );
+    }
     let mut color_raster = Raster::filled(64, 64, Rgba::new(200, 60, 60, 255));
     mengaying_engine::filters::hue_saturation(&mut color_raster, None, 120.0, 0.0, 0.0);
     check!("HSL 调整", color_raster.get(10, 10).r < 150);
