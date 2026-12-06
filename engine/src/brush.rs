@@ -27,6 +27,8 @@ pub struct BrushParams {
     pub pressure_opacity: bool,
     /// 压感曲线：0 线性 1 柔和（低压力更灵敏） 2 强烈（高压力更灵敏）
     pub pressure_curve: u8,
+    /// 笔尖最小尺寸比例（轻压时的半径下限，0.02~1.0）
+    pub pressure_min: f32,
     /// 笔尖：0 圆形 1 方形 2 铅笔（硬像素） 3 喷枪（低流量叠加）
     pub tip: u8,
 }
@@ -384,7 +386,8 @@ impl StrokeSession {
             ),
             _ => (
                 if self.params.pressure_size {
-                    self.radius * (0.25 + 0.75 * pr)
+                    let floor = self.params.pressure_min.clamp(0.02, 1.0);
+                    self.radius * (floor + (1.0 - floor) * pr)
                 } else {
                     self.radius
                 },
