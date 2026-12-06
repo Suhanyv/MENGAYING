@@ -257,7 +257,7 @@ pub fn handle_wm_input(lparam: isize) {
             if press as usize > prev_max {
                 MAX_RAW_PRESSURE.store(press as usize, Ordering::Relaxed);
             }
-            let max_seen = MAX_RAW_PRESSURE.load(Ordering::Relaxed).max(1023) as f32;
+            let max_seen = MAX_RAW_PRESSURE.load(Ordering::Relaxed).max(3072) as f32;
             LAST_RAW_PRESSURE.store(press as usize, Ordering::Relaxed);
             let linear = (press as f32 / max_seen).clamp(0.0, 1.0);
             let curved = linear.powf(gamma());
@@ -268,14 +268,15 @@ pub fn handle_wm_input(lparam: isize) {
             PEN_Y.store(y as usize, Ordering::Relaxed);
             PEN_SEQ.fetch_add(1, Ordering::Relaxed);
             LAST_MS.store(now_ms(), Ordering::Relaxed);
-            let should_log = (press > 0 && n < 80) || (n % 200 == 0 && press > 0);
+            static LOGC: AtomicUsize = AtomicUsize::new(0);
+            let should_log = press > 0 && LOGC.fetch_add(1, Ordering::Relaxed) < 120;
             if should_log {
                 log(&format!(
-                    "#{n} VENDOR x={x} y={y} press={press} max={max_seen:.0} norm={norm:.3} tilt=({},{})",
-                    data[8] as i8,
-                    data[9] as i8
+                    "#{n} VENDOR press={press} max={max_seen:.0} norm={norm:.3} data=[{}]",
+                    data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
                 ));
             }
+        } else if data.len() >= 8 {
         } else if data.len() >= 8 {
             let x = u16::from_le_bytes([data[2], data[3]]) as u32;
             let y = u16::from_le_bytes([data[4], data[5]]) as u32;
@@ -303,8 +304,15 @@ pub fn pen_pressure() -> (bool, f32) {
 
 /// 压感诊断：(最近原始压力, 观测最大, 归一化压力)
 pub fn pressure_debug() -> (u32, u32, f32) {
-    let last = LAST_RAW_PRESSURE.load(Ordering::Relaxed) as u32;
     let max = MAX_RAW_PRESSURE.load(Ordering::Relaxed) as u32;
+    let ms = LAST_MS.load(Ordering::Relaxed);
+    let now = now_ms();
+    // 超过 400ms 没有新报文 → 笔已离开，原始值归零（避免"一直涨"的错觉）
+    let fresh = ms != 0 && now.saturating_sub(ms) <= 400;
+    if !fresh {
+        return (0, max, 0.0);
+    }
+    let last = LAST_RAW_PRESSURE.load(Ordering::Relaxed) as u32;
     let bits = PEN_PRESSURE_BITS.load(Ordering::Relaxed) as u32;
     (last, max, f32::from_bits(bits))
 }
