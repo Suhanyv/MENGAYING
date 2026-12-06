@@ -127,6 +127,7 @@ fn register(hwnd: isize) {
             (0x0Du16, 0x04u16), // 数字化器-触摸屏
             (0x0Du16, 0x01u16), // 数字化器-指针
             (0x0Du16, 0x05u16), // 数字化器-触摸板
+            (0xFF0Au16, 0x01u16), // 厂商自定义集合（可能含压力）
         ] {
             let dev = RawInputDevice {
                 usage_page: page,
@@ -149,6 +150,7 @@ fn register(hwnd: isize) {
         }
         REG_OK.store(if ok_count > 0 { 1 } else { 2 }, Ordering::Relaxed);
         log(&format!("注册完成：{ok_count} 个用法页，hwnd={hwnd}"));
+        dump_devices();
     }
 }
 
@@ -228,22 +230,37 @@ pub fn handle_wm_input(lparam: isize) {
         if let Ok(mut l) = LAST_REPORT.lock() {
             *l = format!("sizeHid={size_hid} [{hex}]");
         }
+        // HIDDUMP：完整报文记录（诊断用，最多 300 条）
+        {
+            static DUMP_N: AtomicUsize = AtomicUsize::new(0);
+            let dn = DUMP_N.fetch_add(1, Ordering::Relaxed);
+            if dn < 300 && std::env::var_os("MENGAYING_DEBUG").is_some() {
+                let all_hex: String = data
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                log(&format!(
+                    "HIDDUMP #{} sizeHid={} count={} data=[{}]",
+                    dn, size_hid, buf[off + 4], all_hex
+                ));
+            }
+        }
         // 解析：[按键, Xlo, Xhi, Ylo, Yhi, Plo, Phi, ...]
-        if data.len() >= 7 {
-            let press = u16::from_le_bytes([data[5], data[6]]);
-            let x = u16::from_le_bytes([data[1], data[2]]);
-            let y = u16::from_le_bytes([data[3], data[4]]);
-            // 自校准：跟踪观测到的最大压力值
+        // Vendor 12-byte report: [0]=ID [1]=flags [2..4]=X [4..6]=Y [6..8]=pressure [8]=tiltX [9]=tiltY
+        // Digitizer 10-byte report: position only (no pressure)
+        if data.len() >= 12 {
+            let press = u16::from_le_bytes([data[6], data[7]]) as u32;
+            let x = u16::from_le_bytes([data[2], data[3]]) as u32;
+            let y = u16::from_le_bytes([data[4], data[5]]) as u32;
             let prev_max = MAX_RAW_PRESSURE.load(Ordering::Relaxed);
             if press as usize > prev_max {
                 MAX_RAW_PRESSURE.store(press as usize, Ordering::Relaxed);
             }
             let max_seen = MAX_RAW_PRESSURE.load(Ordering::Relaxed).max(1023) as f32;
             LAST_RAW_PRESSURE.store(press as usize, Ordering::Relaxed);
-            // 低压增强曲线（0.75 次方）：轻触也能有响应
             let linear = (press as f32 / max_seen).clamp(0.0, 1.0);
             let curved = linear.powf(gamma());
-            // EMA 平滑（0.6 新值 + 0.4 旧值）：避免压力抖动
             let prev = f32::from_bits(PEN_PRESSURE_BITS.load(Ordering::Relaxed) as u32);
             let norm = if prev > 0.0 { prev * 0.4 + curved * 0.6 } else { curved };
             PEN_PRESSURE_BITS.store(norm.clamp(0.0, 1.0).to_bits() as usize, Ordering::Relaxed);
@@ -251,14 +268,22 @@ pub fn handle_wm_input(lparam: isize) {
             PEN_Y.store(y as usize, Ordering::Relaxed);
             PEN_SEQ.fetch_add(1, Ordering::Relaxed);
             LAST_MS.store(now_ms(), Ordering::Relaxed);
-            if n < 40 {
+            let should_log = (press > 0 && n < 80) || (n % 200 == 0 && press > 0);
+            if should_log {
                 log(&format!(
-                    "#{n} 解析 x={x} y={y} 压力原始={press} 最大={max_seen:.0} 归一={norm:.3} 按键={:02X} [{hex}]",
-                    data[0]
+                    "#{n} VENDOR x={x} y={y} press={press} max={max_seen:.0} norm={norm:.3} tilt=({},{})",
+                    data[8] as i8,
+                    data[9] as i8
                 ));
             }
-        } else if n < 20 {
-            log(&format!("#{n} HID sizeHid={size_hid} 数据过短 [{hex}]"));
+        } else if data.len() >= 8 {
+            let x = u16::from_le_bytes([data[2], data[3]]) as u32;
+            let y = u16::from_le_bytes([data[4], data[5]]) as u32;
+            PEN_X.store(x as usize, Ordering::Relaxed);
+            PEN_Y.store(y as usize, Ordering::Relaxed);
+            if n < 20 {
+                log(&format!("#{n} DIGITIZER x={x} y={y} (no pressure)"));
+            }
         }
     }
 }
@@ -296,4 +321,139 @@ pub fn stats() -> (usize, usize, usize) {
         COUNT_HID.load(Ordering::Relaxed),
         COUNT_OTHER.load(Ordering::Relaxed),
     )
+}
+
+/// 诊断：枚举 Raw Input 设备与其 HID 顶层用法（写入日志）
+pub fn dump_devices() {
+    use std::ffi::c_void;
+    unsafe {
+        #[repr(C)]
+        struct RawInputDeviceList {
+            h_device: isize,
+            dw_type: u32,
+        }
+        #[repr(C)]
+        struct HidCaps {
+            usage: u16,
+            usage_page: u16,
+            input_report_byte_length: u16,
+            output_report_byte_length: u16,
+            feature_report_byte_length: u16,
+            reserved: [u16; 17],
+            link_collection_nodes: [u16; 20],
+            number_link_collection_nodes: u16,
+        }
+        type GetList = unsafe extern "system" fn(*mut RawInputDeviceList, *mut u32, u32) -> u32;
+        type GetName = unsafe extern "system" fn(isize, u32, *mut c_void, *mut u32) -> u32;
+        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        let kernel32 = LoadLibraryA(b"kernel32.dll\0".as_ptr());
+        let hid = LoadLibraryA(b"hid.dll\0".as_ptr());
+        if user32.is_null() || kernel32.is_null() {
+            log("dump_devices: 库加载失败");
+            return;
+        }
+        let Some(gl_p) = GetProcAddress(user32, b"GetRawInputDeviceList\0".as_ptr()) else {
+            return;
+        };
+        let Some(gn_p) = GetProcAddress(user32, b"GetRawInputDeviceInfoA\0".as_ptr()) else {
+            return;
+        };
+        let Some(cf_p) = GetProcAddress(kernel32, b"CreateFileW\0".as_ptr()) else {
+            return;
+        };
+        let Some(ch_p) = GetProcAddress(kernel32, b"CloseHandle\0".as_ptr()) else {
+            return;
+        };
+        type CreateFile = unsafe extern "system" fn(
+            *const u16,
+            u32,
+            u32,
+            *mut c_void,
+            u32,
+            u32,
+            isize,
+        ) -> isize;
+        type CloseHandle = unsafe extern "system" fn(isize) -> i32;
+        let get_list: GetList = std::mem::transmute(gl_p);
+        let get_name: GetName = std::mem::transmute(gn_p);
+        let create_file: CreateFile = std::mem::transmute(cf_p);
+        let close_handle: CloseHandle = std::mem::transmute(ch_p);
+        let mut count: u32 = 0;
+        get_list(
+            std::ptr::null_mut(),
+            &mut count,
+            std::mem::size_of::<RawInputDeviceList>() as u32,
+        );
+        if count == 0 || count > 64 {
+            log(&format!("设备枚举异常 count={count}"));
+            return;
+        }
+        let mut list: Vec<RawInputDeviceList> = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            list.push(RawInputDeviceList {
+                h_device: 0,
+                dw_type: 0,
+            });
+        }
+        let n = get_list(
+            list.as_mut_ptr(),
+            &mut count,
+            std::mem::size_of::<RawInputDeviceList>() as u32,
+        );
+        log(&format!("RawInput 设备数: {n}"));
+        for (i, d) in list.iter().enumerate() {
+            let mut len: u32 = 0;
+            get_name(d.h_device, 0x2000_0007, std::ptr::null_mut(), &mut len);
+            let mut name_buf = vec![0u8; (len + 2) as usize];
+            let mut got = len;
+            get_name(
+                d.h_device,
+                0x2000_0007,
+                name_buf.as_mut_ptr() as *mut c_void,
+                &mut got,
+            );
+            let name_end = name_buf.iter().position(|&b| b == 0).unwrap_or(0);
+            let name = String::from_utf8_lossy(&name_buf[..name_end]).into_owned();
+            let mut line = format!("设备#{i} type={} name={}", d.dw_type, name);
+            if !hid.is_null() && !name.is_empty() {
+                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                let h = create_file(
+                    wide.as_ptr(),
+                    0,
+                    0x0000_0001 | 0x0000_0002,
+                    std::ptr::null_mut(),
+                    3,
+                    0,
+                    0,
+                );
+                if h != -1 && h != 0 {
+                    type GetPrep = unsafe extern "system" fn(isize, *mut *mut c_void) -> i32;
+                    type GetCaps = unsafe extern "system" fn(*mut c_void, *mut HidCaps) -> i32;
+                    type FreePrep = unsafe extern "system" fn(*mut c_void) -> i32;
+                    if let (Some(gp), Some(gc), Some(fp)) = (
+                        GetProcAddress(hid, b"HidD_GetPreparsedData\0".as_ptr()),
+                        GetProcAddress(hid, b"HidP_GetCaps\0".as_ptr()),
+                        GetProcAddress(hid, b"HidD_FreePreparsedData\0".as_ptr()),
+                    ) {
+                        let get_prep: GetPrep = std::mem::transmute(gp);
+                        let get_caps: GetCaps = std::mem::transmute(gc);
+                        let free_prep: FreePrep = std::mem::transmute(fp);
+                        let mut prep: *mut c_void = std::ptr::null_mut();
+                        if get_prep(h, &mut prep) != 0 && !prep.is_null() {
+                            let mut caps: HidCaps = std::mem::zeroed();
+                            if get_caps(prep, &mut caps) != 0 {
+                                line.push_str(&format!(
+                                    " [HID usagePage=0x{:04X} usage=0x{:02X} inLen={}]",
+                                    caps.usage_page, caps.usage, caps.input_report_byte_length
+                                ));
+                            }
+                            free_prep(prep);
+                        }
+                    }
+                    close_handle(h);
+                }
+            }
+            log(&line);
+        }
+    }
 }
