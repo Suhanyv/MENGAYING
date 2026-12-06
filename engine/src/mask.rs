@@ -96,3 +96,67 @@ impl Mask {
         self.data.iter().any(|&v| v != 0)
     }
 }
+
+/// Grayscale RLE encode: [count(1)=1..127 repeat | 0x80|count literal]
+pub fn encode_rle_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 4 + 16);
+    let mut i = 0usize;
+    let n = data.len();
+    while i < n {
+        let v = data[i];
+        let mut run = 1usize;
+        while run < 127 && i + run < n && data[i + run] == v {
+            run += 1;
+        }
+        if run > 1 {
+            out.push(run as u8);
+            out.push(v);
+            i += run;
+        } else {
+            let start = i;
+            i += 1;
+            while i < n && (i - start) < 127 && (i + 1 >= n || data[i] != data[i + 1]) {
+                i += 1;
+            }
+            let len = i - start;
+            out.push(0x80 | len as u8);
+            out.extend_from_slice(&data[start..i]);
+        }
+    }
+    out
+}
+
+/// Grayscale RLE decode
+pub fn decode_rle_bytes(data: &[u8], out: &mut [u8]) -> bool {
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < data.len() && pos < out.len() {
+        let c = data[i];
+        i += 1;
+        if c & 0x80 == 0 {
+            let run = c as usize;
+            if i >= data.len() {
+                return false;
+            }
+            let v = data[i];
+            i += 1;
+            for _ in 0..run {
+                if pos >= out.len() {
+                    break;
+                }
+                out[pos] = v;
+                pos += 1;
+            }
+        } else {
+            let len = (c & 0x7f) as usize;
+            if i + len > data.len() {
+                return false;
+            }
+            let end = (pos + len).min(out.len());
+            out[pos..end].copy_from_slice(&data[i..i + (end - pos)]);
+            pos = end;
+            i += len;
+        }
+    }
+    pos == out.len()
+}
