@@ -175,6 +175,8 @@ struct App {
     pressure_curve: u8,
     /// 压感强度曲线指数（0.4=更灵敏 1.0=线性）
     pressure_gamma: f32,
+    /// 笔尖最小尺寸（轻压半径下限）
+    pressure_min: f32,
     tip: u8,
     active_layer: usize,
     tex: Option<egui::TextureHandle>,
@@ -556,6 +558,7 @@ impl App {
             pressure_opacity: true,
             pressure_curve: 0,
             pressure_gamma: 0.75,
+            pressure_min: 0.25,
             tip: 0,
             active_layer: 0,
             tex: None,
@@ -689,6 +692,7 @@ impl App {
             pressure_size: self.pressure_size,
             pressure_opacity: self.pressure_opacity,
             pressure_curve: self.pressure_curve,
+            pressure_min: self.pressure_min,
             tip: self.tip,
         }
     }
@@ -965,6 +969,7 @@ impl App {
             pressure_size: self.pressure_size,
             pressure_opacity: self.pressure_opacity,
             pressure_curve: self.pressure_curve,
+            pressure_min: self.pressure_min,
             pressure_gamma: self.pressure_gamma,
             tip: self.tip,
             active_layer: 0,
@@ -2531,6 +2536,33 @@ impl App {
                 .text("压感强度")
                 .suffix(" 越小越灵敏"),
         );
+        ui.add(
+            egui::Slider::new(&mut self.pressure_min, 0.02..=1.0)
+                .text("笔尖最小")
+                .suffix(" 轻压细线"),
+        );
+        // 压感诊断
+        egui::CollapsingHeader::new("压感诊断")
+            .default_open(false)
+            .show(ui, |ui| {
+                let (raw, max_raw, norm) = rawpen::pressure_debug();
+                ui.label(format!("原始 {} / 峰值 {} → 归一 {:.3}", raw, max_raw, norm));
+                if ui.button("重置校准").clicked() {
+                    rawpen::reset_calibration();
+                    self.status = "压感校准已重置".to_owned();
+                }
+                let (reg, hid, other) = rawpen::stats();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "RawInput:{} HID {} 其他 {}",
+                        if reg == 1 { "已注册" } else { "未注册" },
+                        hid,
+                        other
+                    ))
+                    .weak()
+                    .small(),
+                );
+            });
         // 画笔预设库
         ui.label(egui::RichText::new("笔刷细节").strong());
         ui.add(
@@ -4065,6 +4097,7 @@ fn run_selftest() -> i32 {
         pressure_size: true,
         pressure_opacity: true,
         pressure_curve: 0,
+        pressure_min: 0.25,
         tip: 0,
     };
     let pts: Vec<BrushPoint> = (0..40)
@@ -4143,6 +4176,36 @@ fn run_selftest() -> i32 {
     let mut curve_raster = Raster::filled(64, 64, Rgba::new(100, 100, 100, 255));
     mengaying_engine::filters::tone_curve(&mut curve_raster, None, 20.0, 0.0, 0.0);
     check!("色调曲线（阴影提亮）", curve_raster.get(10, 10).r > 100);
+    // 压感最小笔尖：低压力下半径应更小
+    {
+        let mut thin = Raster::new(64, 64);
+        let mut thick = Raster::new(64, 64);
+        let base = BrushParams {
+            size: 40.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            color: Rgba::new(0, 0, 0, 255),
+            erase: false,
+            pressure_size: true,
+            pressure_opacity: false,
+            pressure_curve: 0,
+            pressure_min: 0.05,
+            tip: 0,
+        };
+        let mut p2 = base;
+        p2.pressure_min = 0.9;
+        let pt = BrushPoint {
+            x: 32.0,
+            y: 32.0,
+            pressure: 0.1,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        };
+        mengaying_engine::brush::stroke(&mut thin, None, &[pt], &base);
+        mengaying_engine::brush::stroke(&mut thick, None, &[pt], &p2);
+        let count = |r: &Raster| r.px.chunks_exact(4).filter(|p| p[3] > 0).count();
+        check!("压感最小笔尖（低压力更细）", count(&thin) < count(&thick));
+    }
     // 蒙版历史（撤销/重做）
     {
         let mut md = Document::new(32, 32, Rgba::new(255, 255, 255, 255));
