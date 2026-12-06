@@ -276,6 +276,19 @@ pub fn pen_pressure() -> (bool, f32) {
     (true, f32::from_bits(bits).clamp(0.0, 1.0))
 }
 
+/// 压感诊断：(最近原始压力, 观测最大, 归一化压力)
+pub fn pressure_debug() -> (u32, u32, f32) {
+    let last = LAST_RAW_PRESSURE.load(Ordering::Relaxed) as u32;
+    let max = MAX_RAW_PRESSURE.load(Ordering::Relaxed) as u32;
+    let bits = PEN_PRESSURE_BITS.load(Ordering::Relaxed) as u32;
+    (last, max, f32::from_bits(bits))
+}
+
+/// 重置压感自校准
+pub fn reset_calibration() {
+    MAX_RAW_PRESSURE.store(0, Ordering::Relaxed);
+}
+
 /// (注册结果, HID 报文数, 其他报文数)
 pub fn stats() -> (usize, usize, usize) {
     (
