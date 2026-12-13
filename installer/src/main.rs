@@ -194,7 +194,7 @@ impl eframe::App for Installer {
             ui.horizontal(|ui| {
                 ui.heading("MENGAYING 安装程序");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("v0.17.0").weak());
+                    ui.label(egui::RichText::new("v0.18.0").weak());
                 });
             });
             ui.add_space(6.0);
