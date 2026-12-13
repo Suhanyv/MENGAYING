@@ -13,6 +13,45 @@ const PAYLOAD: &[u8] = include_bytes!(concat!(
 ));
 
 const APP_EXE: &str = "MENGAYING.exe";
+const UNINSTALL_CMD: &str = "卸载 MENGAYING.cmd";
+const UNINSTALL_PS1: &str = "uninstall-mengaying.ps1";
+
+/// 生成卸载脚本内容（PowerShell，UTF-8 BOM 写入）
+/// 安全保护：
+/// 1) 拒绝盘符根目录 / 空路径
+/// 2) 目标目录必须存在本程序 exe
+/// 3) 只删除本程序的已知文件，不递归删除用户文件
+/// 4) 仅在目录为空时才删除目录本身
+fn uninstall_ps_content(dir: &str) -> String {
+    let dir = dir.trim_end_matches('\\').trim_end_matches('/');
+    format!(
+        concat!(
+            "$ErrorActionPreference = 'Continue'\n",
+            "$d = '{dir}'\n",
+            "if ([string]::IsNullOrWhiteSpace($d)) {{ Write-Host '[安全] 路径为空，已取消'; exit 1 }}\n",
+            "if ($d -match '^[A-Za-z]:[\\\\/]?$') {{ Write-Host '[安全] 拒绝删除盘符根目录'; exit 1 }}\n",
+            "if (-not (Test-Path -LiteralPath (Join-Path $d '{exe}'))) {{ Write-Host '[安全] 目录中没有 {exe}，已取消'; exit 1 }}\n",
+            "Write-Host '正在卸载 MENGAYING...'\n",
+            "$names = @('{exe}','使用说明.txt','.mengaying','{ps1}','{cmd}','Uninstall MENGAYING.cmd','mengaying-pencap.exe')\n",
+            "foreach ($n in $names) {{ Remove-Item -LiteralPath (Join-Path $d $n) -Force -ErrorAction SilentlyContinue }}\n",
+            "$desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'MENGAYING 原生版.lnk'\n",
+            "if (Test-Path -LiteralPath $desk) {{ Remove-Item -LiteralPath $desk -Force -ErrorAction SilentlyContinue }}\n",
+            "$sm = Join-Path ([Environment]::GetFolderPath('Programs')) 'MENGAYING'\n",
+            "if (Test-Path -LiteralPath $sm) {{ Remove-Item -LiteralPath $sm -Recurse -Force -ErrorAction SilentlyContinue }}\n",
+            "$left = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue)\n",
+            "if ($left.Count -eq 0) {{ Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue; Write-Host 'MENGAYING 已卸载' }}\n",
+            "else {{ Write-Host '程序文件已删除；目录中还有其它文件，已保留：'; $left | ForEach-Object {{ Write-Host ('  ' + $_.Name) }} }}\n",
+            "Write-Host ''\n",
+            "Write-Host '按任意键关闭...'\n",
+            "try {{ $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown') }} catch {{ Start-Sleep -Seconds 5 }}\n"
+        ),
+        dir = dir,
+        exe = APP_EXE,
+        ps1 = UNINSTALL_PS1,
+        cmd = UNINSTALL_CMD
+    )
+}
+
 
 /// 使用说明（安装时一并释放）
 const USAGE: &str = include_str!("../assets/使用说明.txt");
@@ -50,6 +89,23 @@ impl Installer {
     }
 
     fn do_install(&mut self) {
+        // SAFETY: refuse drive roots / UNC roots / empty paths (prevents whole-drive wipe on uninstall)
+        let raw = self.dir.trim().trim_end_matches('\\').trim_end_matches('/').to_string();
+        if raw.is_empty() {
+            self.error = Some("Install path is empty".to_owned());
+            self.step = Step::Done;
+            return;
+        }
+        let is_drive_root = {
+            let b = raw.as_bytes();
+            b.len() == 2 && b[1] == b':'
+        };
+        if is_drive_root {
+            self.error = Some(format!("Refusing to install into drive root: {}. Choose a subfolder.", raw));
+            self.step = Step::Done;
+            return;
+        }
+        self.dir = raw;
         self.progress = 0.05;
         let dest = PathBuf::from(&self.dir);
         if let Err(e) = std::fs::create_dir_all(&dest) {
@@ -84,14 +140,25 @@ impl Installer {
             .status();
         self.progress = 0.9;
         // 卸载脚本（纯命令，无载荷）
-        let uninstall = dest.join("卸载 MENGAYING.cmd");
-        let _ = std::fs::write(
-            &uninstall,
-            format!(
-                "@echo off\r\nchcp 65001 >nul\r\ndel \"%USERPROFILE%\\Desktop\\MENGAYING 原生版.lnk\" 2>nul\r\ndel /F /Q \"{}\\{}\" 2>nul\r\nrmdir /S /Q \"{}\" 2>nul\r\necho MENGAYING 已卸载\r\npause\r\n",
-                workdir, APP_EXE, workdir
-            ),
+        // SAFE uninstaller: PowerShell script (UTF-8 BOM) + thin cmd launcher
+        let dir_no_slash = workdir.trim_end_matches('\\').trim_end_matches('/').to_string();
+        let ps_path = dest.join(UNINSTALL_PS1);
+        let ps_text = uninstall_ps_content(&dir_no_slash);
+        {
+            // 带 BOM 写入，保证中文路径/文件名在 PowerShell 中正确解析
+            let mut bytes = Vec::with_capacity(ps_text.len() + 3);
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            bytes.extend_from_slice(ps_text.as_bytes());
+            let _ = std::fs::write(&ps_path, bytes);
+        }
+        let cmd_path = dest.join(UNINSTALL_CMD);
+        let cmd_text = format!(
+            "@echo off\r\nchcp 65001 >nul\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0{}\"\r\n",
+            UNINSTALL_PS1
         );
+        let _ = std::fs::write(&cmd_path, cmd_text);
+        // install marker
+        let _ = std::fs::write(dest.join(".mengaying"), "MENGAYING install marker");
         self.progress = 1.0;
         self.installed_exe = exe;
         self.install_ok = true;
@@ -127,7 +194,7 @@ impl eframe::App for Installer {
             ui.horizontal(|ui| {
                 ui.heading("MENGAYING 安装程序");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("v0.4.0").weak());
+                    ui.label(egui::RichText::new("v0.17.0").weak());
                 });
             });
             ui.add_space(6.0);
@@ -190,7 +257,7 @@ impl eframe::App for Installer {
                         ui.add_space(8.0);
                         ui.label(format!("程序位置：{}", self.installed_exe.display()));
                         ui.label("已创建：桌面快捷方式、开始菜单快捷方式、使用说明、卸载程序");
-                        ui.label("卸载：运行安装目录中的「卸载 MENGAYING.cmd」");
+                        ui.label("卸载：运行安装目录中的「卸载 MENGAYING.cmd」（带安全保护，只删除本程序文件）");
                         ui.add_space(10.0);
                         ui.checkbox(&mut self.launch_after, "立即启动 MENGAYING");
                         ui.add_space(14.0);
