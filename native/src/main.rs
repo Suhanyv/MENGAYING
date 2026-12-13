@@ -304,6 +304,10 @@ struct App {
     brush_presets: Vec<BrushPreset>,
     /// 预设名输入
     preset_name: String,
+    /// 右键快捷笔刷面板位置（拖动/平移不触发，仅单击）
+    brush_popup: Option<egui::Pos2>,
+    /// 最近使用的颜色（快捷面板色板）
+    recent_colors: Vec<Rgba>,
     /// 锁定的图层 id（禁止绘制/滤镜）
     locked_layers: std::collections::HashSet<u32>,
     /// 套索路径（文档坐标）
@@ -637,6 +641,8 @@ impl App {
             pending_full_row: None,
             lasso_pts: Vec::new(),
             locked_layers: std::collections::HashSet::new(),
+            brush_popup: None,
+            recent_colors: Vec::new(),
             groups: Vec::new(),
             tabs: Vec::new(),
             tab_title: "未命名".to_owned(),
@@ -816,6 +822,120 @@ impl App {
         }
         let t = self.tabs.remove(i);
         self.status = format!("已关闭 {}", t.title);
+    }
+
+    /// 右键快捷笔刷面板：大小/硬度/不透明度/笔尖/色板/预设，一键切换
+    fn brush_popup_ui(&mut self, ctx: &egui::Context) {
+        let Some(pos) = self.brush_popup else {
+            return;
+        };
+        let mut close = false;
+        egui::Area::new(egui::Id::new("brush_quick_popup"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(260.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("快捷笔刷").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_size, 1.0..=200.0)
+                            .text("大小")
+                            .suffix("px"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_hardness, 0.0..=1.0).text("硬度"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_opacity, 0.01..=1.0).text("不透明度"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.pressure_min, 0.02..=1.0).text("笔尖最小"),
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("笔尖");
+                        for (tip, name) in
+                            [(0u8, "圆"), (1, "方"), (2, "铅笔"), (3, "喷枪"), (4, "自定义")]
+                        {
+                            if ui.selectable_label(self.tip == tip, name).clicked() {
+                                self.tip = tip;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("颜色");
+                        let mut fg = [self.fg.r, self.fg.g, self.fg.b, self.fg.a];
+                        if ui.color_edit_button_srgba_unmultiplied(&mut fg).changed() {
+                            let c = Rgba::new(fg[0], fg[1], fg[2], fg[3]);
+                            self.fg = c;
+                            self.push_recent_color(c);
+                        }
+                        for c in self.recent_colors.clone().into_iter().take(8) {
+                            let col = egui::Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a);
+                            if ui
+                                .add(
+                                    egui::Button::new("")
+                                        .fill(col)
+                                        .min_size(egui::vec2(20.0, 20.0)),
+                                )
+                                .on_hover_text(format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b))
+                                .clicked()
+                            {
+                                self.fg = c;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("橡皮").clicked() {
+                            self.tool = Tool::Eraser;
+                        }
+                        if ui.button("吸管").clicked() {
+                            self.tool = Tool::Eyedropper;
+                        }
+                        if ui.button("画笔").clicked() {
+                            self.tool = Tool::Brush;
+                        }
+                        if ui.button("对称").clicked() {
+                            self.sym_mode = if self.sym_mode == 0 { 1 } else { 0 };
+                        }
+                    });
+                    if !self.brush_presets.is_empty() {
+                        ui.separator();
+                        ui.label("预设");
+                        ui.horizontal_wrapped(|ui| {
+                            let presets = self.brush_presets.clone();
+                            for p in presets {
+                                if ui.small_button(&p.name).clicked() {
+                                    self.brush_size = p.size;
+                                    self.brush_hardness = p.hardness;
+                                    self.brush_opacity = p.opacity;
+                                    self.tip = p.tip;
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.brush_popup = None;
+        }
+    }
+
+    /// 记录最近颜色（最多 8 个，去重）
+    fn push_recent_color(&mut self, c: Rgba) {
+        self.recent_colors.retain(|x| !(x.r == c.r && x.g == c.g && x.b == c.b));
+        self.recent_colors.insert(0, c);
+        self.recent_colors.truncate(8);
     }
 
     fn refresh_composite(&mut self) {
@@ -1049,6 +1169,8 @@ impl App {
             pending_full_row: None,
             lasso_pts: Vec::new(),
             locked_layers: std::collections::HashSet::new(),
+            brush_popup: None,
+            recent_colors: Vec::new(),
             groups: Vec::new(),
             tabs: Vec::new(),
             tab_title: "未命名".to_owned(),
@@ -1748,6 +1870,41 @@ impl App {
         // 空格按下时禁用工具主键操作
         let primary_ok = !space;
 
+        // 诊断：记录本帧的鼠标交互信号
+        {
+            let (sec_click, sec_drag, sec_stop, prim_click) = (
+                resp.clicked_by(egui::PointerButton::Secondary),
+                resp.dragged_by(egui::PointerButton::Secondary),
+                resp.drag_stopped_by(egui::PointerButton::Secondary),
+                resp.clicked_by(egui::PointerButton::Primary),
+            );
+            if sec_click || sec_drag || sec_stop {
+                let hovered = resp.hovered();
+                let _ = std::fs::write(
+                    "F:\\temp\\mouse.log",
+                    format!(
+                        "sec_click={sec_click} sec_drag={sec_drag} sec_stop={sec_stop} prim_click={prim_click} hovered={hovered}"
+                    ),
+                );
+            }
+        }
+        // 右键单击：打开快捷笔刷面板（右键拖动仍是平移，不冲突）
+        if resp.clicked_by(egui::PointerButton::Secondary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.brush_popup = Some(p);
+                let _ = std::fs::write(
+                    "F:\\temp\\popup.log",
+                    format!("open at {:.0},{:.0}", p.x, p.y),
+                );
+            }
+        }
+        // 只有真正拖动（>8px）才关面板，避免单击被误判为拖动
+        if self.brush_popup.is_some()
+            && resp.dragged_by(egui::PointerButton::Secondary)
+            && resp.drag_delta().length() > 8.0
+        {
+            self.brush_popup = None;
+        }
         // 放大镜工具：点击放大，右键缩小
         if self.tool == Tool::Zoom {
             if resp.clicked_by(egui::PointerButton::Primary) {
@@ -2322,6 +2479,10 @@ impl App {
             }
             if i.key_pressed(Key::F1) {
                 self.show_help = true;
+            }
+            if i.key_pressed(Key::F2) {
+                // 快捷笔刷面板（与右键单击画布等价）
+                self.brush_popup = Some(self.canvas_rect.center());
             }
             if i.key_pressed(Key::F9) {
                 self.show_left = !self.show_left;
@@ -3323,6 +3484,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
         self.frame_count += 1;
+        
         // 压感曲线同步给原始报文解析器
         rawpen::set_gamma(self.pressure_gamma);
         // 窗口句柄就绪后由 UI 线程挂载子类（SetWindowSubclass 必须在窗口所属线程调用）
@@ -3474,6 +3636,7 @@ impl eframe::App for App {
         });
 
         self.dialogs(ctx);
+        self.brush_popup_ui(ctx);
 
         // 启动时检查自动保存（应用内确认框）
         if !self.restore_checked {
